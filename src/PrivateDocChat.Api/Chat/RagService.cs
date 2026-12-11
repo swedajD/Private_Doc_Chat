@@ -15,6 +15,7 @@ public sealed record RetrievedChunkRow(
     Guid DocumentVersionId,
     int VersionNumber,
     int ChunkIndex,
+    int? PageNumber,
     string Content,
     double Distance);
 
@@ -24,6 +25,7 @@ public sealed record VerifiedCitation(
     Guid ChunkId,
     string DocumentTitle,
     int VersionNumber,
+    int? PageNumber,
     string Quote);
 
 public sealed record GroundedChatResult(
@@ -46,6 +48,7 @@ public sealed class RagService(
                c.document_version_id AS "DocumentVersionId",
                v.version_number AS "VersionNumber",
                c.chunk_index AS "ChunkIndex",
+               c.page_number AS "PageNumber",
                c.content AS "Content",
                (c.embedding <=> @queryEmbedding) AS "Distance"
         FROM document_chunks c
@@ -105,6 +108,7 @@ public sealed class RagService(
                            c.document_version_id AS "DocumentVersionId",
                            v.version_number AS "VersionNumber",
                            c.chunk_index AS "ChunkIndex",
+                           c.page_number AS "PageNumber",
                            c.content AS "Content",
                            c.embedding AS "EmbeddingJson"
                     FROM document_chunks c
@@ -136,6 +140,7 @@ public sealed class RagService(
                         r.DocumentVersionId,
                         r.VersionNumber,
                         r.ChunkIndex,
+                        r.PageNumber,
                         r.Content,
                         dist);
                 })
@@ -165,7 +170,7 @@ public sealed class RagService(
         }
 
         var promptChunks = candidates
-            .Select(c => new RetrievedChunkForPrompt(c.ChunkId, c.DocumentId, c.DocumentTitle, c.VersionNumber, c.Content))
+            .Select(c => new RetrievedChunkForPrompt(c.ChunkId, c.DocumentId, c.DocumentTitle, c.VersionNumber, c.PageNumber, c.Content))
             .ToList();
 
         var modelReply = await geminiClient.GenerateGroundedAnswerAsync(question, promptChunks, ct);
@@ -229,6 +234,7 @@ public sealed class RagService(
                     chunk.ChunkId,
                     chunk.DocumentTitle,
                     chunk.VersionNumber,
+                    chunk.PageNumber,
                     rawCitation.Quote.Trim()));
             }
         }
@@ -286,6 +292,7 @@ public sealed class RagService(
         public Guid DocumentVersionId { get; set; }
         public int VersionNumber { get; set; }
         public int ChunkIndex { get; set; }
+        public int? PageNumber { get; set; }
         public string Content { get; set; } = string.Empty;
         public string EmbeddingJson { get; set; } = "[]";
     }

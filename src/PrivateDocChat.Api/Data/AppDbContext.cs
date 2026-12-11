@@ -113,6 +113,7 @@ public sealed class AppDbContext(
             e.Property(x => x.UserId).HasColumnName("user_id");
             e.Property(x => x.ChatId).HasColumnName("chat_id");
             e.Property(x => x.ChunkIndex).HasColumnName("chunk_index");
+            e.Property(x => x.PageNumber).HasColumnName("page_number");
             e.Property(x => x.Content).HasColumnName("content").IsRequired();
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
 
@@ -171,6 +172,7 @@ public sealed class AppDbContext(
             e.Property(x => x.ChunkId).HasColumnName("chunk_id");
             e.Property(x => x.DocumentTitle).HasColumnName("document_title").IsRequired().HasMaxLength(300);
             e.Property(x => x.VersionNumber).HasColumnName("version_number");
+            e.Property(x => x.PageNumber).HasColumnName("page_number");
             e.Property(x => x.Quote).HasColumnName("quote").IsRequired();
             e.HasIndex(x => x.UserId);
             e.HasIndex(x => new { x.UserId, x.ChatId });

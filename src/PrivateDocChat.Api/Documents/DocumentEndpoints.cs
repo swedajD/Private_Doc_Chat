@@ -96,63 +96,37 @@ public static class DocumentEndpoints
                 return Results.NotFound();
             }
 
-            if (!request.HasFormContentType)
+            var (parsed, errorResult) = await TryParseUploadAsync(request, ct);
+            if (errorResult is not null)
             {
-                return Results.BadRequest(new { error = "Multipart form data with a file is required." });
+                return errorResult;
             }
 
-            var form = await request.ReadFormAsync(ct);
-            var file = form.Files.GetFile("file");
-            if (file is null || file.Length == 0)
-            {
-                return Results.BadRequest(new { error = "A non-empty file is required." });
-            }
-
-            if (file.Length > DocumentProcessor.MaxFileBytes)
-            {
-                return Results.BadRequest(new { error = "File exceeds the 10 MB size limit." });
-            }
-
-            if (!DocumentProcessor.IsAllowedExtension(file.FileName))
-            {
-                return Results.BadRequest(new { error = "Only .txt, .md, and .pdf files are supported." });
-            }
-
-            var titleInput = form["title"].ToString().Trim();
-            var title = string.IsNullOrWhiteSpace(titleInput)
-                ? Path.GetFileNameWithoutExtension(file.FileName)
-                : titleInput;
-
-            if (string.IsNullOrWhiteSpace(title))
-            {
-                title = "Untitled Document";
-            }
-
-            var bytes = await ReadFileBytesAsync(file, ct);
-            var text = DocumentProcessor.ExtractText(bytes, file.FileName);
-            var chunks = DocumentProcessor.ChunkText(text);
-            if (chunks.Count == 0)
-            {
-                return Results.BadRequest(new { error = "No extractable text found in document." });
-            }
-
-            List<float[]> embeddings;
+            IReadOnlyList<float[]> embeddings;
             try
             {
-                embeddings = await EmbedChunksAsync(geminiClient, chunks, ct);
+                embeddings = await geminiClient.EmbedBatchAsync(
+                    parsed!.Chunks.Select(c => c.Content).ToList(),
+                    "RETRIEVAL_DOCUMENT",
+                    ct);
             }
-            catch (GeminiTransientException)
+            catch (GeminiTransientException ex)
             {
-                return Results.Json(
-                    new { error = "AI embedding service is temporarily busy (503). Please try again in a moment." },
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
+                return TransientGeminiErrorResult(ex);
             }
 
             var now = DateTimeOffset.UtcNow;
             var docId = Guid.NewGuid();
             var versionId = Guid.NewGuid();
-            var safeFileName = Path.GetFileName(file.FileName);
-            var storagePath = await fileStore.SaveAsync(userId, docId, versionId, safeFileName, bytes, ct);
+            var title = string.IsNullOrWhiteSpace(parsed.TitleInput)
+                ? Path.GetFileNameWithoutExtension(parsed.SafeFileName)
+                : parsed.TitleInput;
+            if (string.IsNullOrWhiteSpace(title))
+            {
+                title = "Untitled Document";
+            }
+
+            var storagePath = await fileStore.SaveAsync(userId, docId, versionId, parsed.SafeFileName, parsed.Bytes, ct);
 
             try
             {
@@ -176,15 +150,15 @@ public static class DocumentEndpoints
                     UserId = userId,
                     ChatId = chatId,
                     VersionNumber = 1,
-                    FileName = safeFileName.Length > 300 ? safeFileName[..300] : safeFileName,
-                    ContentType = string.IsNullOrWhiteSpace(file.ContentType) ? "application/octet-stream" : file.ContentType,
+                    FileName = parsed.SafeFileName.Length > 300 ? parsed.SafeFileName[..300] : parsed.SafeFileName,
+                    ContentType = parsed.ContentType,
                     StoragePath = storagePath,
-                    Sha256 = DocumentProcessor.ComputeSha256Hex(bytes),
+                    Sha256 = DocumentProcessor.ComputeSha256Hex(parsed.Bytes),
                     IsCurrent = true,
                     CreatedAt = now
                 };
 
-                var chunkEntities = chunks.Select((chunkText, idx) => new DocumentChunk
+                var chunkEntities = parsed.Chunks.Select((chunk, idx) => new DocumentChunk
                 {
                     Id = Guid.NewGuid(),
                     DocumentId = docId,
@@ -192,7 +166,8 @@ public static class DocumentEndpoints
                     UserId = userId,
                     ChatId = chatId,
                     ChunkIndex = idx,
-                    Content = chunkText,
+                    PageNumber = chunk.PageNumber,
+                    Content = chunk.Content,
                     Embedding = new Vector(embeddings[idx]),
                     CreatedAt = now
                 }).ToList();
@@ -253,52 +228,28 @@ public static class DocumentEndpoints
                 return Results.NotFound();
             }
 
-            if (!request.HasFormContentType)
+            var (parsed, errorResult) = await TryParseUploadAsync(request, ct);
+            if (errorResult is not null)
             {
-                return Results.BadRequest(new { error = "Multipart form data with a file is required." });
+                return errorResult;
             }
 
-            var form = await request.ReadFormAsync(ct);
-            var file = form.Files.GetFile("file");
-            if (file is null || file.Length == 0)
-            {
-                return Results.BadRequest(new { error = "A non-empty file is required." });
-            }
-
-            if (file.Length > DocumentProcessor.MaxFileBytes)
-            {
-                return Results.BadRequest(new { error = "File exceeds the 10 MB size limit." });
-            }
-
-            if (!DocumentProcessor.IsAllowedExtension(file.FileName))
-            {
-                return Results.BadRequest(new { error = "Only .txt, .md, and .pdf files are supported." });
-            }
-
-            var bytes = await ReadFileBytesAsync(file, ct);
-            var text = DocumentProcessor.ExtractText(bytes, file.FileName);
-            var chunks = DocumentProcessor.ChunkText(text);
-            if (chunks.Count == 0)
-            {
-                return Results.BadRequest(new { error = "No extractable text found in document." });
-            }
-
-            List<float[]> embeddings;
+            IReadOnlyList<float[]> embeddings;
             try
             {
-                embeddings = await EmbedChunksAsync(geminiClient, chunks, ct);
+                embeddings = await geminiClient.EmbedBatchAsync(
+                    parsed!.Chunks.Select(c => c.Content).ToList(),
+                    "RETRIEVAL_DOCUMENT",
+                    ct);
             }
-            catch (GeminiTransientException)
+            catch (GeminiTransientException ex)
             {
-                return Results.Json(
-                    new { error = "AI embedding service is temporarily busy (503). Please try again in a moment." },
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
+                return TransientGeminiErrorResult(ex);
             }
 
             var now = DateTimeOffset.UtcNow;
             var newVersionId = Guid.NewGuid();
-            var safeFileName = Path.GetFileName(file.FileName);
-            var storagePath = await fileStore.SaveAsync(userId, doc.Id, newVersionId, safeFileName, bytes, ct);
+            var storagePath = await fileStore.SaveAsync(userId, doc.Id, newVersionId, parsed.SafeFileName, parsed.Bytes, ct);
 
             try
             {
@@ -326,15 +277,15 @@ public static class DocumentEndpoints
                     UserId = userId,
                     ChatId = chatId,
                     VersionNumber = nextVersionNumber,
-                    FileName = safeFileName.Length > 300 ? safeFileName[..300] : safeFileName,
-                    ContentType = string.IsNullOrWhiteSpace(file.ContentType) ? "application/octet-stream" : file.ContentType,
+                    FileName = parsed.SafeFileName.Length > 300 ? parsed.SafeFileName[..300] : parsed.SafeFileName,
+                    ContentType = parsed.ContentType,
                     StoragePath = storagePath,
-                    Sha256 = DocumentProcessor.ComputeSha256Hex(bytes),
+                    Sha256 = DocumentProcessor.ComputeSha256Hex(parsed.Bytes),
                     IsCurrent = true,
                     CreatedAt = now
                 };
 
-                var chunkEntities = chunks.Select((chunkText, idx) => new DocumentChunk
+                var chunkEntities = parsed.Chunks.Select((chunk, idx) => new DocumentChunk
                 {
                     Id = Guid.NewGuid(),
                     DocumentId = doc.Id,
@@ -342,7 +293,8 @@ public static class DocumentEndpoints
                     UserId = userId,
                     ChatId = chatId,
                     ChunkIndex = idx,
-                    Content = chunkText,
+                    PageNumber = chunk.PageNumber,
+                    Content = chunk.Content,
                     Embedding = new Vector(embeddings[idx]),
                     CreatedAt = now
                 }).ToList();
@@ -450,24 +402,76 @@ public static class DocumentEndpoints
         return app;
     }
 
+    private sealed record ParsedUpload(
+        byte[] Bytes,
+        string SafeFileName,
+        string ContentType,
+        string TitleInput,
+        List<TextChunk> Chunks);
+
+    private static async Task<(ParsedUpload? Parsed, IResult? Error)> TryParseUploadAsync(
+        HttpRequest request,
+        CancellationToken ct)
+    {
+        if (!request.HasFormContentType)
+        {
+            return (null, Results.BadRequest(new { error = "Multipart form data with a file is required." }));
+        }
+
+        var form = await request.ReadFormAsync(ct);
+        var file = form.Files.GetFile("file");
+        if (file is null || file.Length == 0)
+        {
+            return (null, Results.BadRequest(new { error = "A non-empty file is required." }));
+        }
+
+        if (file.Length > DocumentProcessor.MaxFileBytes)
+        {
+            return (null, Results.BadRequest(new { error = "File exceeds the 10 MB size limit." }));
+        }
+
+        if (!DocumentProcessor.IsAllowedExtension(file.FileName))
+        {
+            return (null, Results.BadRequest(new { error = "Only .txt, .md, and .pdf files are supported." }));
+        }
+
+        var bytes = await ReadFileBytesAsync(file, ct);
+        List<ExtractedPage> pages;
+        try
+        {
+            pages = DocumentProcessor.ExtractPages(bytes, file.FileName);
+        }
+        catch (DocumentValidationException ex)
+        {
+            return (null, Results.BadRequest(new { error = ex.Message }));
+        }
+
+        var chunks = DocumentProcessor.ChunkPages(pages);
+        if (chunks.Count == 0)
+        {
+            return (null, Results.BadRequest(new { error = "No extractable text found in document." }));
+        }
+
+        var safeFileName = Path.GetFileName(file.FileName);
+        var contentType = string.IsNullOrWhiteSpace(file.ContentType) ? "application/octet-stream" : file.ContentType;
+        return (new ParsedUpload(bytes, safeFileName, contentType, form["title"].ToString().Trim(), chunks), null);
+    }
+
+    private static IResult TransientGeminiErrorResult(GeminiTransientException ex)
+    {
+        var statusCode = ex.StatusCode == StatusCodes.Status429TooManyRequests
+            ? StatusCodes.Status429TooManyRequests
+            : StatusCodes.Status503ServiceUnavailable;
+        var message = ex.StatusCode == StatusCodes.Status429TooManyRequests
+            ? "AI embedding rate limit reached (429). Please try again shortly."
+            : "AI embedding service is temporarily busy (503). Please try again in a moment.";
+        return Results.Json(new { error = message }, statusCode: statusCode);
+    }
+
     private static async Task<byte[]> ReadFileBytesAsync(IFormFile file, CancellationToken ct)
     {
         await using var ms = new MemoryStream();
         await file.CopyToAsync(ms, ct);
         return ms.ToArray();
-    }
-
-    private static async Task<List<float[]>> EmbedChunksAsync(
-        IGeminiClient geminiClient,
-        IReadOnlyList<string> chunks,
-        CancellationToken ct)
-    {
-        var embeddings = new List<float[]>(chunks.Count);
-        foreach (var chunk in chunks)
-        {
-            var vector = await geminiClient.EmbedAsync(chunk, "RETRIEVAL_DOCUMENT", ct);
-            embeddings.Add(vector);
-        }
-        return embeddings;
     }
 }

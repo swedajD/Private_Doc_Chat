@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS document_chunks (
     user_id uuid NOT NULL,
     chat_id uuid NOT NULL,
     chunk_index integer NOT NULL,
+    page_number integer NULL,
     content text NOT NULL,
     embedding vector(768) NULL,
     created_at timestamptz NOT NULL
@@ -81,6 +82,7 @@ CREATE TABLE IF NOT EXISTS message_citations (
     chunk_id uuid NOT NULL,
     document_title varchar(300) NOT NULL,
     version_number integer NOT NULL,
+    page_number integer NULL,
     quote text NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_message_citations_user_id ON message_citations (user_id);

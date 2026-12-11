@@ -25,6 +25,7 @@ public sealed record CitationDto(
     Guid ChunkId,
     string DocumentTitle,
     int VersionNumber,
+    int? PageNumber,
     string Quote);
 
 public sealed record ChatMessageDto(
@@ -226,6 +227,7 @@ public static class ChatEndpoints
                             c.ChunkId,
                             c.DocumentTitle,
                             c.VersionNumber,
+                            c.PageNumber,
                             c.Quote))
                         .ToList()))
                 .ToListAsync(ct);
@@ -309,6 +311,7 @@ public static class ChatEndpoints
                     ChunkId = c.ChunkId,
                     DocumentTitle = c.DocumentTitle,
                     VersionNumber = c.VersionNumber,
+                    PageNumber = c.PageNumber,
                     Quote = c.Quote
                 }).ToList()
             };
@@ -331,6 +334,7 @@ public static class ChatEndpoints
                     c.ChunkId,
                     c.DocumentTitle,
                     c.VersionNumber,
+                    c.PageNumber,
                     c.Quote)).ToList()));
         });
 

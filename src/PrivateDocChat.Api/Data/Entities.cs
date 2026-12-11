@@ -62,6 +62,7 @@ public sealed class DocumentChunk
     public Guid UserId { get; set; }
     public Guid ChatId { get; set; }
     public int ChunkIndex { get; set; }
+    public int? PageNumber { get; set; }
     public string Content { get; set; } = string.Empty;
     public Vector? Embedding { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
@@ -94,6 +95,7 @@ public sealed class MessageCitation
     public Guid ChunkId { get; set; }
     public string DocumentTitle { get; set; } = string.Empty;
     public int VersionNumber { get; set; }
+    public int? PageNumber { get; set; }
     public string Quote { get; set; } = string.Empty;
 
     public ChatMessage ChatMessage { get; set; } = null!;

@@ -79,6 +79,19 @@ public sealed class FakeGeminiClient : IGeminiClient
         return Task.FromResult(vec);
     }
 
+    public async Task<IReadOnlyList<float[]>> EmbedBatchAsync(
+        IReadOnlyList<string> texts,
+        string taskType,
+        CancellationToken ct)
+    {
+        var results = new List<float[]>(texts.Count);
+        foreach (var text in texts)
+        {
+            results.Add(await EmbedAsync(text, taskType, ct));
+        }
+        return results;
+    }
+
     public Task<GeminiAnswerDto> GenerateGroundedAnswerAsync(
         string question,
         IReadOnlyList<RetrievedChunkForPrompt> chunks,

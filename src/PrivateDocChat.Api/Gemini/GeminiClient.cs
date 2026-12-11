@@ -28,6 +28,7 @@ public sealed record RetrievedChunkForPrompt(
     Guid DocumentId,
     string DocumentTitle,
     int VersionNumber,
+    int? PageNumber,
     string Content);
 
 public sealed record GeminiCitationDto(
@@ -42,6 +43,7 @@ public sealed record GeminiAnswerDto(
 public interface IGeminiClient
 {
     Task<float[]> EmbedAsync(string text, string taskType, CancellationToken ct);
+    Task<IReadOnlyList<float[]>> EmbedBatchAsync(IReadOnlyList<string> texts, string taskType, CancellationToken ct);
     Task<GeminiAnswerDto> GenerateGroundedAnswerAsync(
         string question,
         IReadOnlyList<RetrievedChunkForPrompt> chunks,
@@ -90,6 +92,60 @@ public sealed class GeminiRestClient(
         }
 
         return values;
+    }
+
+    public async Task<IReadOnlyList<float[]>> EmbedBatchAsync(
+        IReadOnlyList<string> texts,
+        string taskType,
+        CancellationToken ct)
+    {
+        if (texts.Count == 0)
+        {
+            return [];
+        }
+
+        var opts = options.Value;
+        RequireApiKey(opts.ApiKey);
+
+        const int maxBatchSize = 50;
+        var results = new List<float[]>(texts.Count);
+        var url = $"{opts.BaseUrl.TrimEnd('/')}/models/{opts.EmbeddingModel}:batchEmbedContents";
+
+        for (var offset = 0; offset < texts.Count; offset += maxBatchSize)
+        {
+            var batch = texts.Skip(offset).Take(maxBatchSize).ToList();
+            var payloadJson = JsonSerializer.Serialize(new
+            {
+                requests = batch.Select(t => new
+                {
+                    model = $"models/{opts.EmbeddingModel}",
+                    content = new
+                    {
+                        parts = new[] { new { text = t } }
+                    },
+                    taskType,
+                    outputDimensionality = opts.EmbeddingDimensions
+                })
+            }, JsonOptions);
+
+            using var response = await SendWithRetryAsync(url, payloadJson, opts.ApiKey, "batchEmbedContents", hasFallback: false, ct);
+            var body = await response.Content.ReadFromJsonAsync<BatchEmbedContentResponse>(JsonOptions, ct);
+            if (body?.Embeddings is null || body.Embeddings.Count != batch.Count)
+            {
+                throw new InvalidOperationException("Gemini batchEmbedContents returned mismatched embedding count.");
+            }
+
+            foreach (var emb in body.Embeddings)
+            {
+                if (emb.Values is null || emb.Values.Length == 0)
+                {
+                    throw new InvalidOperationException("Gemini batchEmbedContents returned an empty embedding.");
+                }
+                results.Add(emb.Values);
+            }
+        }
+
+        return results;
     }
 
     public async Task<GeminiAnswerDto> GenerateGroundedAnswerAsync(
@@ -250,7 +306,8 @@ public sealed class GeminiRestClient(
         {
             var safeTitle = EscapeTagContent(chunk.DocumentTitle);
             var safeContent = EscapeTagContent(chunk.Content);
-            sb.AppendLine($"<document_excerpt chunk_id=\"{chunk.ChunkId}\" doc_title=\"{safeTitle}\" version=\"{chunk.VersionNumber}\">");
+            var pageAttr = chunk.PageNumber.HasValue ? $" page=\"{chunk.PageNumber.Value}\"" : string.Empty;
+            sb.AppendLine($"<document_excerpt chunk_id=\"{chunk.ChunkId}\" doc_title=\"{safeTitle}\" version=\"{chunk.VersionNumber}\"{pageAttr}>");
             sb.AppendLine(safeContent);
             sb.AppendLine("</document_excerpt>");
         }
@@ -326,6 +383,9 @@ public sealed class GeminiRestClient(
 
     private sealed record EmbedContentResponse(
         [property: JsonPropertyName("embedding")] EmbedValues? Embedding);
+
+    private sealed record BatchEmbedContentResponse(
+        [property: JsonPropertyName("embeddings")] List<EmbedValues>? Embeddings);
 
     private sealed record EmbedValues(
         [property: JsonPropertyName("values")] float[]? Values);

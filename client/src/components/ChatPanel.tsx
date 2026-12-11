@@ -205,6 +205,11 @@ export function ChatPanel({
                                   <span className="rounded-full bg-white border border-slate-200 px-2 py-0.5 text-[10px] font-semibold text-slate-600 tabular-nums">
                                     v{cit.versionNumber}
                                   </span>
+                                  {cit.pageNumber !== null && (
+                                    <span className="rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 tabular-nums">
+                                      p.{cit.pageNumber}
+                                    </span>
+                                  )}
                                 </div>
                                 <button
                                   type="button"

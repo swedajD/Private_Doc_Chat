@@ -30,6 +30,7 @@ export interface Citation {
   chunkId: string;
   documentTitle: string;
   versionNumber: number;
+  pageNumber: number | null;
   quote: string;
 }
 
