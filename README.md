@@ -117,3 +117,4 @@ In `RagService.VerifyModelReply`, the server treats model output as untrusted: G
 ## Supporting Docs
 
 - Rules & AI setup: [AGENTS.md](AGENTS.md) and [AI_SETUP.md](AI_SETUP.md)
+- Demo walkthrough & core decision defense: [VIDEO_TRANSCRIPT.md](VIDEO_TRANSCRIPT.md)
