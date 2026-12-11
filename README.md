@@ -76,6 +76,14 @@ The application is structured as a single ASP.NET Core 10 monolith (`src/Private
 
 ## 3. Decisions & Trade-Offs
 
+### Core Decision: Server-Verified Citations Over Streaming
+
+The decision I'd defend hardest is refusing to stream LLM tokens and instead gating every answer behind synchronous, server-side citation verification—falling back to `"not found"` on any mismatch.
+
+In enterprise SaaS, users make real operational and financial decisions from the UI. Streaming partial tokens looks snappy, but once a hallucinated number renders on screen, the user has already been misled.
+
+In `RagService.VerifyModelReply`, the server treats model output as untrusted: Gemini receives zero tools, returns structured JSON, and the backend verifies in C# that every cited `chunkId` came from that user's current-version SQL query and that the exact quote appears inside that stored chunk. If the model omits citations, fabricates an ID, or alters a quote, the server discards the answer and returns `"not found"`. This trades ~1–2 seconds of extra latency and occasional false negatives on paraphrased answers for a guarantee that no ungrounded claim is ever persisted or shown as verified truth.
+
 | Decision                                                                          | Alternative Considered                          | Rationale & Trade-Off                                                                                                                                                                                                                                                                   |
 | :-------------------------------------------------------------------------------- | :---------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Single ASP.NET Core monolith + PostgreSQL/`pgvector`**                          | Separate Python API + dedicated vector database | Keeps auth, ACID version transactions, chat state, and vector search in one deployable service and one database. Trade-off: upload/embedding shares compute with web API requests instead of scaling separately.                                                                        |
