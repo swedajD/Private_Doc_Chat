@@ -120,7 +120,17 @@ public static class DocumentEndpoints
                 return Results.BadRequest(new { error = "No extractable text found in document." });
             }
 
-            var embeddings = await EmbedChunksAsync(geminiClient, chunks, ct);
+            List<float[]> embeddings;
+            try
+            {
+                embeddings = await EmbedChunksAsync(geminiClient, chunks, ct);
+            }
+            catch (GeminiTransientException)
+            {
+                return Results.Json(
+                    new { error = "AI embedding service is temporarily busy (503). Please try again in a moment." },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
 
             var now = DateTimeOffset.UtcNow;
             var docId = Guid.NewGuid();
@@ -245,7 +255,17 @@ public static class DocumentEndpoints
                 return Results.BadRequest(new { error = "No extractable text found in document." });
             }
 
-            var embeddings = await EmbedChunksAsync(geminiClient, chunks, ct);
+            List<float[]> embeddings;
+            try
+            {
+                embeddings = await EmbedChunksAsync(geminiClient, chunks, ct);
+            }
+            catch (GeminiTransientException)
+            {
+                return Results.Json(
+                    new { error = "AI embedding service is temporarily busy (503). Please try again in a moment." },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
 
             var now = DateTimeOffset.UtcNow;
             var newVersionId = Guid.NewGuid();

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
@@ -11,8 +12,15 @@ public sealed class GeminiOptions
     public string ApiKey { get; set; } = string.Empty;
     public string BaseUrl { get; set; } = "https://generativelanguage.googleapis.com/v1beta";
     public string ChatModel { get; set; } = "gemini-3.8-flash";
+    public string FallbackChatModel { get; set; } = string.Empty;
     public string EmbeddingModel { get; set; } = "gemini-embedding-2";
     public int EmbeddingDimensions { get; set; } = 768;
+}
+
+public sealed class GeminiTransientException(int statusCode, string operation)
+    : Exception($"Gemini {operation} temporarily unavailable (HTTP {statusCode}).")
+{
+    public int StatusCode { get; } = statusCode;
 }
 
 public sealed record RetrievedChunkForPrompt(
@@ -61,7 +69,7 @@ public sealed class GeminiRestClient(
         RequireApiKey(opts.ApiKey);
 
         var url = $"{opts.BaseUrl.TrimEnd('/')}/models/{opts.EmbeddingModel}:embedContent";
-        var payload = new
+        var payloadJson = JsonSerializer.Serialize(new
         {
             model = $"models/{opts.EmbeddingModel}",
             content = new
@@ -70,20 +78,9 @@ public sealed class GeminiRestClient(
             },
             taskType,
             outputDimensionality = opts.EmbeddingDimensions
-        };
+        }, JsonOptions);
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, url)
-        {
-            Content = JsonContent.Create(payload, options: JsonOptions)
-        };
-        request.Headers.Add("x-goog-api-key", opts.ApiKey);
-
-        using var response = await httpClient.SendAsync(request, ct);
-        if (!response.IsSuccessStatusCode)
-        {
-            logger.LogWarning("Gemini embedContent failed with HTTP {StatusCode}", (int)response.StatusCode);
-            throw new InvalidOperationException($"Gemini embedContent failed with HTTP {(int)response.StatusCode}.");
-        }
+        using var response = await SendWithRetryAsync(url, payloadJson, opts.ApiKey, "embedContent", ct);
 
         var body = await response.Content.ReadFromJsonAsync<EmbedContentResponse>(JsonOptions, ct);
         var values = body?.Embedding?.Values;
@@ -103,42 +100,115 @@ public sealed class GeminiRestClient(
         var opts = options.Value;
         RequireApiKey(opts.ApiKey);
 
-        var url = $"{opts.BaseUrl.TrimEnd('/')}/models/{opts.ChatModel}:generateContent";
         var jsonPayload = BuildGenerateContentJson(question, chunks);
+        var primaryUrl = $"{opts.BaseUrl.TrimEnd('/')}/models/{opts.ChatModel}:generateContent";
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, url)
-        {
-            Content = new StringContent(jsonPayload, Encoding.UTF8, "application/json")
-        };
-        request.Headers.Add("x-goog-api-key", opts.ApiKey);
-
-        using var response = await httpClient.SendAsync(request, ct);
-        if (!response.IsSuccessStatusCode)
-        {
-            logger.LogWarning("Gemini generateContent failed with HTTP {StatusCode}", (int)response.StatusCode);
-            throw new InvalidOperationException($"Gemini generateContent failed with HTTP {(int)response.StatusCode}.");
-        }
-
-        var body = await response.Content.ReadFromJsonAsync<GenerateContentResponse>(JsonOptions, ct);
-        var rawText = body?.Candidates?
-            .FirstOrDefault()?.Content?.Parts?
-            .FirstOrDefault()?.Text;
-
-        if (string.IsNullOrWhiteSpace(rawText))
-        {
-            return new GeminiAnswerDto("not_found", "not found", []);
-        }
-
+        HttpResponseMessage response;
         try
         {
-            var parsed = JsonSerializer.Deserialize<GeminiAnswerDto>(rawText, JsonOptions);
-            return parsed ?? new GeminiAnswerDto("not_found", "not found", []);
+            response = await SendWithRetryAsync(primaryUrl, jsonPayload, opts.ApiKey, "generateContent", ct);
         }
-        catch (JsonException)
+        catch (GeminiTransientException) when (!string.IsNullOrWhiteSpace(opts.FallbackChatModel))
         {
-            logger.LogWarning("Gemini generateContent returned non-schema JSON output.");
-            return new GeminiAnswerDto("not_found", "not found", []);
+            var fallbackUrl = $"{opts.BaseUrl.TrimEnd('/')}/models/{opts.FallbackChatModel.Trim()}:generateContent";
+            logger.LogWarning("Primary chat model unavailable; trying configured fallback model.");
+            response = await SendWithRetryAsync(fallbackUrl, jsonPayload, opts.ApiKey, "generateContent", ct);
         }
+
+        using (response)
+        {
+            var body = await response.Content.ReadFromJsonAsync<GenerateContentResponse>(JsonOptions, ct);
+            var rawText = body?.Candidates?
+                .FirstOrDefault()?.Content?.Parts?
+                .FirstOrDefault()?.Text;
+
+            if (string.IsNullOrWhiteSpace(rawText))
+            {
+                return new GeminiAnswerDto("not_found", "not found", []);
+            }
+
+            try
+            {
+                var parsed = JsonSerializer.Deserialize<GeminiAnswerDto>(rawText, JsonOptions);
+                return parsed ?? new GeminiAnswerDto("not_found", "not found", []);
+            }
+            catch (JsonException)
+            {
+                logger.LogWarning("Gemini generateContent returned non-schema JSON output.");
+                return new GeminiAnswerDto("not_found", "not found", []);
+            }
+        }
+    }
+
+    private async Task<HttpResponseMessage> SendWithRetryAsync(
+        string url,
+        string jsonPayload,
+        string apiKey,
+        string operation,
+        CancellationToken ct)
+    {
+        const int maxAttempts = 3;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(jsonPayload, Encoding.UTF8, "application/json")
+            };
+            request.Headers.Add("x-goog-api-key", apiKey);
+
+            var response = await httpClient.SendAsync(request, ct);
+            if (response.IsSuccessStatusCode)
+            {
+                return response;
+            }
+
+            var status = (int)response.StatusCode;
+            var isTransient = response.StatusCode is
+                HttpStatusCode.TooManyRequests or
+                HttpStatusCode.InternalServerError or
+                HttpStatusCode.BadGateway or
+                HttpStatusCode.ServiceUnavailable or
+                HttpStatusCode.GatewayTimeout;
+
+            var retryDelay = GetRetryDelay(response, attempt);
+            response.Dispose();
+
+            if (!isTransient)
+            {
+                logger.LogWarning("Gemini {Operation} failed with HTTP {StatusCode}", operation, status);
+                throw new InvalidOperationException($"Gemini {operation} failed with HTTP {status}.");
+            }
+
+            logger.LogWarning(
+                "Gemini {Operation} transient HTTP {StatusCode} on attempt {Attempt}/{MaxAttempts}",
+                operation,
+                status,
+                attempt,
+                maxAttempts);
+
+            if (attempt == maxAttempts)
+            {
+                throw new GeminiTransientException(status, operation);
+            }
+
+            await Task.Delay(retryDelay, ct);
+        }
+
+        throw new GeminiTransientException(StatusCodes.Status503ServiceUnavailable, operation);
+    }
+
+    private static TimeSpan GetRetryDelay(HttpResponseMessage response, int attempt)
+    {
+        if (response.Headers.RetryAfter?.Delta is { } delta && delta > TimeSpan.Zero)
+        {
+            return delta <= TimeSpan.FromSeconds(5) ? delta : TimeSpan.FromSeconds(5);
+        }
+
+        return attempt switch
+        {
+            1 => TimeSpan.FromMilliseconds(600),
+            _ => TimeSpan.FromMilliseconds(1800)
+        };
     }
 
     public static string BuildGenerateContentJson(

@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using PrivateDocChat.Api.Auth;
 using PrivateDocChat.Api.Data;
+using PrivateDocChat.Api.Gemini;
 
 namespace PrivateDocChat.Api.Chat;
 
@@ -79,7 +80,17 @@ public static class ChatEndpoints
                 return Results.BadRequest(new { error = "Question exceeds 2000 character limit." });
             }
 
-            var result = await ragService.AskAsync(userId, question, ct);
+            GroundedChatResult result;
+            try
+            {
+                result = await ragService.AskAsync(userId, question, ct);
+            }
+            catch (GeminiTransientException)
+            {
+                return Results.Json(
+                    new { error = "AI model service is temporarily busy (503). Please try again in a moment." },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
             var now = DateTimeOffset.UtcNow;
 
             var userMsg = new ChatMessage

@@ -6,6 +6,8 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using PrivateDocChat.Api.Chat;
 using PrivateDocChat.Api.Data;
 using PrivateDocChat.Api.Documents;
@@ -427,5 +429,69 @@ public sealed class RuleEnforcementTests
         using var body = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
         Assert.Equal("ok", body.RootElement.GetProperty("status").GetString());
         Assert.Equal("ok", body.RootElement.GetProperty("database").GetString());
+    }
+
+    [Fact]
+    public async Task GeminiClient_RetriesTransient503_AndChatReturns503WhenExhausted()
+    {
+        var attempts = 0;
+        var handler = new StubHttpMessageHandler(_ =>
+        {
+            attempts++;
+            if (attempts == 1)
+            {
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            }
+
+            var modelJson = JsonSerializer.Serialize(new
+            {
+                status = "answered",
+                answer = "Confirmed.",
+                citations = new[] { new { chunkId = Guid.Empty.ToString(), quote = "Confirmed fact" } }
+            });
+            var geminiResp = JsonSerializer.Serialize(new
+            {
+                candidates = new[]
+                {
+                    new { content = new { parts = new[] { new { text = modelJson } } } }
+                }
+            });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(geminiResp, Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var geminiClient = new GeminiRestClient(
+            httpClient,
+            Options.Create(new GeminiOptions { ApiKey = "test-key" }),
+            NullLogger<GeminiRestClient>.Instance);
+
+        var reply = await geminiClient.GenerateGroundedAnswerAsync(
+            "Check?",
+            [new RetrievedChunkForPrompt(Guid.Empty, Guid.NewGuid(), "Doc", 1, "Confirmed fact")],
+            CancellationToken.None);
+
+        Assert.Equal(2, attempts);
+        Assert.Equal("answered", reply.Status);
+
+        // Endpoint returns clean 503 JSON when Gemini remains unavailable
+        using var factory = new TestWebAppFactory();
+        using var client = CreateCookieClient(factory);
+        await RegisterAndSignInAsync(client, "retry503@example.com");
+        await UploadTextDocAsync(client, "memo.txt", "Memo", "Confirmed fact inside private memo.");
+
+        factory.FakeGemini.CustomAnswerHandler = (_, _) =>
+            throw new GeminiTransientException(503, "generateContent");
+
+        var chatResp = await client.PostAsJsonAsync("/api/chat", new { question = "Confirmed fact?" });
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, chatResp.StatusCode);
+    }
+
+    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(responder(request));
     }
 }
