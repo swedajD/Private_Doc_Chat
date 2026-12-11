@@ -1,0 +1,21 @@
+# Build artifacts
+bin/
+obj/
+out/
+dist/
+client/dist/
+client/node_modules/
+
+# Secrets & local config
+.env
+.env.*
+!.env.example
+appsettings.Development.json
+appsettings.*.local.json
+
+# User uploaded files & test artifacts
+uploads/
+*.user
+*.suo
+.vs/
+TestResults/
