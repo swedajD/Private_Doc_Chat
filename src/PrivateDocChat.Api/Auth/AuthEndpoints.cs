@@ -71,13 +71,13 @@ public static class AuthEndpoints
             var user = await db.Users.FirstOrDefaultAsync(u => u.Email == email, ct);
             if (user is null)
             {
-                return Results.Unauthorized();
+                return Results.Json(new { error = "Invalid email or password." }, statusCode: StatusCodes.Status401Unauthorized);
             }
 
             var verification = hasher.VerifyHashedPassword(user, user.PasswordHash, request.Password);
             if (verification == PasswordVerificationResult.Failed)
             {
-                return Results.Unauthorized();
+                return Results.Json(new { error = "Invalid email or password." }, statusCode: StatusCodes.Status401Unauthorized);
             }
 
             await SignInCookieAsync(httpContext, user);

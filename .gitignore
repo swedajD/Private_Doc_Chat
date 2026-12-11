@@ -3,6 +3,7 @@ bin/
 obj/
 out/
 dist/
+*.tsbuildinfo
 client/dist/
 client/node_modules/
 

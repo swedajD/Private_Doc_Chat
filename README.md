@@ -1,13 +1,20 @@
 # Private Document Chat (RAG)
 
-A multi-tenant private document Q&A application built for high-trust decision making. Users upload private `.txt`, `.md`, and `.pdf` documents, manage document versions, and ask questions that must be backed by **server-verified verbatim citations**—otherwise the system returns **`not found`**.
+A multi-tenant private document Q&A web application built with **ASP.NET Core 10**, **EF Core**, **PostgreSQL + `pgvector`**, and **React + TypeScript + Vite + Tailwind CSS**. Users organize work into separate chats—each with its own isolated document vault—and receive answers backed strictly by **server-verified verbatim citations**, or **`not found`**.
+
+**Live Demo:** [https://private-doc-chat.onrender.com](https://private-doc-chat.onrender.com) _(hosted on Render free tier; initial cold start after 15 min idle takes ~30–60s)_
 
 ---
 
 ## 1. How to Run It
 
-### Option A: One Command with Docker Compose (Recommended for Reviewers)
-Starts PostgreSQL 18 + `pgvector`, initializes the schema (`scripts/init-postgres.sql`), builds the React frontend into `wwwroot`, and runs the ASP.NET Core 10 monolith on **`http://localhost:8080`**:
+### Live URL
+
+Open [https://private-doc-chat.onrender.com](https://private-doc-chat.onrender.com), register an account, create one or more chats, upload `.txt`, `.md`, or `.pdf` files into a chat's vault, and ask questions.
+
+### Option A: One Command with Docker Compose
+
+Starts PostgreSQL 18 + `pgvector`, initializes [scripts/init-postgres.sql](scripts/init-postgres.sql), builds `client/` into `wwwroot`, and serves the monolith on **`http://localhost:8080`**:
 
 ```bash
 cp .env.example .env
@@ -16,24 +23,24 @@ docker compose up --build
 ```
 
 ### Option B: One Command Locally (Without Docker)
-Prerequisites: [.NET 10 SDK](https://dotnet.microsoft.com/), Node.js 22+, PostgreSQL with `pgvector` (`scripts/init-postgres.sql`), and a Gemini API key.
 
-Configure secrets via `dotnet user-secrets` (never commit secrets):
+Prerequisites: [.NET 10 SDK](https://dotnet.microsoft.com/), Node.js 22+, PostgreSQL with `pgvector` ([scripts/init-postgres.sql](scripts/init-postgres.sql)), and a Gemini API key.
+
 ```powershell
 dotnet user-secrets set "ConnectionStrings:Default" "Host=localhost;Port=5432;Database=private_doc_chat;Username=postgres;Password=YOUR_PASSWORD" --project src/PrivateDocChat.Api/PrivateDocChat.Api.csproj
 dotnet user-secrets set "Gemini:ApiKey" "YOUR_GEMINI_API_KEY" --project src/PrivateDocChat.Api/PrivateDocChat.Api.csproj
 ```
 
-Start both API (`http://localhost:5155`) and Vite dev server (`http://localhost:5173`):
 ```powershell
-# Windows PowerShell
+# Windows PowerShell (starts API on :5155 and Vite on :5173)
 .\start.ps1
 
 # Linux / macOS / WSL2
 ./start.sh
 ```
 
-### Run Automated Tests
+### Automated Tests
+
 ```powershell
 dotnet test tests/PrivateDocChat.Tests/PrivateDocChat.Tests.csproj
 ```
@@ -42,64 +49,62 @@ dotnet test tests/PrivateDocChat.Tests/PrivateDocChat.Tests.csproj
 
 ## 2. How It Works
 
-### Architecture
-Single ASP.NET Core 10 monolith (`src/PrivateDocChat.Api/`) + React/TypeScript/Vite/Tailwind SPA (`client/`) + xUnit test suite (`tests/PrivateDocChat.Tests/`).
+The application is structured as a single ASP.NET Core 10 monolith (`src/PrivateDocChat.Api/`) serving a React/TypeScript SPA (`client/`) and backed by PostgreSQL + `pgvector`.
 
-1. **Cookie-Only Authentication (`Auth/AuthEndpoints.cs`, `Auth/CurrentUserAccessor.cs`)**
-   - Passwords are hashed with ASP.NET Core `PasswordHasher<User>`.
-   - Sign-in sets an `HttpOnly`, `SameSite=Lax` cookie (`pdc_auth`).
-   - Every endpoint resolves `UserId` solely from `ClaimTypes.NameIdentifier` on the authenticated cookie principal—never from request bodies, query strings, or route parameters.
-2. **Tenant Isolation & Versioning (`Data/AppDbContext.cs`, `Documents/DocumentEndpoints.cs`)**
-   - `user_id` is stored directly on `documents`, `document_versions`, `document_chunks`, `chat_messages`, and `message_citations`.
-   - EF Core applies global query filters (`x => _currentUser.UserId != null && x.UserId == _currentUser.UserId`) across all user-owned entities, reinforced by explicit `.Where(x => x.UserId == userId)` filters and parameterized raw SQL filters.
-   - Uploading a new version (`POST /api/documents/{id}/versions`) atomically sets prior `DocumentVersion.IsCurrent = false`, inserts the new version with `IsCurrent = true` (guarded by a filtered unique index `WHERE is_current = true`), and updates `Document.CurrentVersionId`.
-3. **Ingestion & Embedding (`Documents/DocumentProcessor.cs`, `Gemini/GeminiClient.cs`)**
-   - Extracts UTF-8 text from `.txt`/`.md` and page text from `.pdf` via `PdfPig`, splits text into overlapping ~900-character chunks on natural boundaries, and embeds each chunk with Gemini `gemini-embedding-2` (`taskType: "RETRIEVAL_DOCUMENT"`, `outputDimensionality: 768`) stored in `pgvector` (`vector(768)`).
-4. **Grounded Retrieval & Server-Side Verification (`Chat/RagService.cs`)**
-   - Embeds the user's question (`taskType: "RETRIEVAL_QUERY"`).
-   - Executes parameterized raw pgvector SQL (`<=>` cosine distance) joining `document_chunks`, `document_versions`, and `documents`, filtering `user_id = @userId` on all three tables plus `v.is_current = TRUE` and `d.current_version_id = v.id`.
-   - If zero chunks qualify within the distance threshold (`0.85`), immediately returns `"not found"` without calling the generation model.
-   - Sends retrieved chunks wrapped in escaped `<document_excerpt>` data delimiters to Gemini `gemini-3.8-flash` (`temperature: 0`, strict JSON `responseSchema`, **no tools/functionDeclarations**).
-   - `RagService.VerifyModelReply` verifies every returned citation against the retrieved chunk set: `chunkId` must belong to the caller's retrieved current-version chunks, and `quote` (whitespace-normalized) must exist as a substring inside that chunk's stored text. If any citation fails verification or citations are empty, the server discards the model output and returns `"not found"`.
-5. **Complete Deletion (`DELETE /api/documents/{id}`)**
-   - Inside a transaction, deletes any `ChatMessage` rows that cite the document (and their `MessageCitation` rows), all `DocumentChunk` rows (and embeddings), all `DocumentVersion` rows, and the `Document` row, then deletes all version files on disk.
-6. **Secret & Logging Hygiene**
-   - `appsettings.json` stores only empty placeholders; `EnableSensitiveDataLogging(false)` is enforced; document text, quotes, and prompts are never logged.
+1. **Cookie-Only Identity (`Auth/AuthEndpoints.cs`, `Auth/CurrentUserAccessor.cs`)**
+   - Passwords are hashed using ASP.NET Core `PasswordHasher<User>`.
+   - Sign-in issues an `HttpOnly`, `SameSite=Lax` cookie (`pdc_auth`), with `UseForwardedHeaders()` configured for reverse-proxy TLS termination in cloud deployments.
+   - Every protected route resolves `UserId` solely from `ClaimTypes.NameIdentifier` on the authenticated cookie principal—never from request bodies, query strings, or URLs.
+2. **Multi-Chat & Tenant Data Isolation (`Data/AppDbContext.cs`, `Chat/ChatEndpoints.cs`)**
+   - Users can create, rename, and delete independent chats (`/api/chats`). Each chat owns its own documents and message history (`chat_id`).
+   - `user_id` and `chat_id` are stored directly on `documents`, `document_versions`, `document_chunks`, `chat_messages`, and `message_citations`.
+   - EF Core global query filters (`_currentUser.UserId != null && x.UserId == _currentUser.UserId`) act as defense-in-depth alongside explicit `.Where(x => x.UserId == userId && x.ChatId == chatId)` predicates and parameterized raw SQL filters.
+3. **Document Ingestion & Versioning (`Documents/DocumentProcessor.cs`, `Documents/DocumentEndpoints.cs`)**
+   - Extracts UTF-8 text from `.txt`/`.md` and page text from `.pdf` via `PdfPig`, splits text into overlapping ~900-character chunks on natural breaks, and indexes embeddings (`gemini-embedding-2`, 768 dimensions) into `pgvector`.
+   - Uploading a replacement version (`POST /api/chats/{chatId}/documents/{id}/versions`) runs inside an ACID transaction: prior versions flip to `is_current = false`, the new version is inserted with `is_current = true` (enforced by a filtered unique index `WHERE is_current = true`), and `documents.current_version_id` updates atomically.
+4. **Grounded Retrieval & Server-Side Citation Verification (`Chat/RagService.cs`, `Gemini/GeminiClient.cs`)**
+   - Parameterized raw SQL queries exact `pgvector` cosine distance (`<=>`) filtering `user_id = @userId`, `chat_id = @chatId`, `v.is_current = TRUE`, and `d.current_version_id = v.id`. Exact vector search avoids approximate-index recall misses under strict per-user/per-chat filtering.
+   - If zero chunks qualify within the distance threshold (`0.85`), the API immediately returns `"not found"` without invoking generation.
+   - Retrieved chunks are wrapped in escaped `<document_excerpt>` data delimiters with a strict `systemInstruction` and **zero tools** (`tools`/`toolConfig` omitted). Transient upstream `429`/`503` errors retry with exponential backoff.
+   - `RagService.VerifyModelReply` inspects the structured JSON output and accepts an answer **only** if every citation references a `chunkId` returned for `(userId, chatId, currentVersion)` and its `quote` (whitespace-normalized) is an actual substring of that chunk's stored text. Otherwise, the server discards the model output and returns `"not found"`.
+5. **Cascade Deletion & Data Hygiene**
+   - Deleting a document (`DELETE /api/chats/{chatId}/documents/{id}`) or deleting a chat (`DELETE /api/chats/{chatId}`) removes stored version files on disk, `document_chunks` (and vectors), `document_versions`, `documents`, quoting `chat_messages`, and `message_citations`.
+   - `appsettings.json` holds zero secrets; `EnableSensitiveDataLogging(false)` is enforced; document text, quotes, and user prompts are never logged.
 
 ---
 
-## 3. Key Decisions & Trade-Offs
+## 3. Decisions & Trade-Offs
 
-| Decision | Alternative Considered | Why This Choice & Trade-Off |
-| :--- | :--- | :--- |
-| **Single ASP.NET Core monolith + PostgreSQL/`pgvector`** | Separate Python RAG microservice + Pinecone/Qdrant | Keeps auth, transactions, document versions, and vector search in one ACID database. Trade-off: less independent scaling of ingestion workers vs a dedicated queue/service. |
-| **Server-side verbatim quote verification before returning any answer** | Streaming tokens directly from Gemini (`SSE`) | Because users make real decisions from answers, we buffer the structured JSON response and reject ungrounded or misquoted claims to `"not found"` before rendering. Trade-off: higher time-to-first-byte and occasional false negatives if the model paraphrases a quote. |
-| **Denormalized `user_id` on every table + EF global filters + explicit SQL filters** | Filtering only via `JOIN documents` or relying on EF filters alone | Defense-in-depth guarantees raw SQL vector queries cannot leak cross-tenant chunks even if a join changes. Trade-off: slight schema redundancy (`user_id` repeated on child tables). |
-| **Cookie authentication (`HttpOnly`, `SameSite=Lax`)** | JWT stored in `localStorage` | Eliminates XSS token theft from `localStorage` and enforces server-derived identity cleanly. Trade-off: requires same-origin / Vite proxy in dev and CSRF care if cross-origin endpoints are added later. |
-| **Plain `.txt`/`.md`/`.pdf` (`PdfPig`) synchronous upload** | OCR pipeline (`Tesseract`) + background job queue | Minimal dependencies, predictable behavior, immediate feedback when a PDF has no text layer. Trade-off: scanned image-only PDFs are rejected rather than OCR'd, and very large documents block the upload HTTP request while embedding. |
+| Decision                                                                          | Alternative Considered                          | Rationale & Trade-Off                                                                                                                                                                                                                                                                   |
+| :-------------------------------------------------------------------------------- | :---------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Single ASP.NET Core monolith + PostgreSQL/`pgvector`**                          | Separate Python API + dedicated vector database | Keeps auth, ACID version transactions, chat state, and vector search in one deployable service and one database. Trade-off: upload/embedding shares compute with web API requests instead of scaling separately.                                                                        |
+| **Server-side verbatim quote check (no streaming)**                               | Streaming tokens directly to the UI (`SSE`)     | Users rely on answers for real decisions, so the server validates every `chunkId` and `quote` before returning or saving an answer—defaulting to `"not found"` on any mismatch. Trade-off: higher response latency and occasional false negatives if the model slightly alters wording. |
+| **Denormalized `user_id` & `chat_id` + EF global filters + explicit SQL filters** | Filtering only at the parent `documents` join   | Prevents accidental cross-tenant or cross-chat leaks in raw SQL vector queries even if queries evolve. Trade-off: minor column duplication across child tables.                                                                                                                         |
+| **HTTP-only cookie auth (`pdc_auth`)**                                            | JWT in `localStorage`                           | Prevents XSS token exfiltration and keeps identity strictly server-derived. Trade-off: requires same-origin / Vite dev proxy and `UseForwardedHeaders()` behind cloud load balancers.                                                                                                   |
+| **Synchronous upload with `PdfPig` (`.txt`, `.md`, `.pdf`)**                      | Background worker + OCR pipeline                | Zero native binary dependencies and immediate validation errors if a PDF lacks a text layer. Trade-off: large PDFs block the upload HTTP call while generating embeddings, and scanned image PDFs are rejected.                                                                         |
 
 ---
 
 ## 4. What I Chose Not to Build (and Why)
 
-- **Streaming LLM responses**: Streaming partial text makes it impossible to guarantee server-verified citations before the user reads an ungrounded claim.
-- **Multi-turn conversational query rewriting / chat memory injection**: Feeding prior chat turns back into retrieval weakens strict grounding and risks propagating earlier context after a document version update or deletion.
-- **OCR for scanned PDFs**: Adding native OCR binaries (`Tesseract`/image rasterizers) adds heavy deployment complexity outside the minimal monolith constraint.
-- **Hybrid BM25 + cross-encoder reranking**: pgvector cosine search over overlapping chunks is simple, auditable, and sufficient for initial accuracy without extra infrastructure.
-- **Shared folders / team RBAC**: Strict single-owner isolation (`user_id`) eliminates complex permission-inheritance bugs in raw vector SQL.
+- **Admin & User Roles (RBAC / Tenant Management Dashboard)**: Omitted an `Admin` role with user-management, org-wide audit views, or cross-user quota controls. In v1, every account owns a strictly isolated private workspace (`user_id` filter on every query), avoiding multi-level authorization bugs until shared organizational workspaces are required.
+- **Background Job Queue for Ingestion (Hangfire / RabbitMQ / Service Bus)**: Chunking and embedding currently execute synchronously during upload so the app deploys as one monolith with zero extra worker processes or broker dependencies.
+- **Enterprise SSO (OIDC / SAML) & Password Reset Flows**: Built lightweight email/password cookie auth with `PasswordHasher<User>` so reviewers can register and test immediately without external IdP.
+- **CI/CD Pipeline & Automated Security Gates (GitHub Actions + Trivy/SAST)**: Focused on reproducible container builds (`Dockerfile` + `docker-compose.yml`) and rule-enforcement tests (`tests/PrivateDocChat.Tests`) rather than multi-stage CI automation first.
 
 ---
 
 ## 5. Biggest Risks in This Product
 
-1. **False-positive trust in partial quotes vs false-negative `"not found"`**: Substring verification proves a quote *exists* in the cited chunk, not that the model's synthesis didn't subtly invert a negation or combine two clauses misleadingly. Conversely, strict verbatim matching rejects valid answers if the model slightly alters punctuation.
-2. **Indirect prompt injection inside uploaded documents**: Even with zero tools and `<document_excerpt>` escaping, adversarial text inside a user's own PDF could attempt to steer the answer wording while still attaching a technically valid quote from the same chunk.
-3. **Synchronous embedding timeouts & API rate limits**: Large PDFs generate many sequential `:embedContent` calls during the upload request; without batching or background jobs, large uploads can hit HTTP timeouts or Gemini rate limits.
-4. **Vector index scaling (`HNSW` / `IVFFlat`)**: For small-to-medium private libraries exact scan with `user_id` filtering is fast and exact, but at large chunk volumes an `HNSW` index + selective pre-filtering must be tuned so `LIMIT @topK` doesn't under-return when filtering by `user_id` and `is_current`.
-5. **Scanned PDFs without embedded text**: Users uploading image-based PDFs receive a `400` ("No extractable text found") rather than OCR extraction.
+1. **Quoted Text Misinterpretation**: Substring verification proves a quoted phrase exists verbatim in the cited chunk, not that the surrounding answer sentence didn't misread a negation, condition, or table column. Conversely, minor punctuation differences from the model can cause valid answers to fall back to `"not found"`.
+2. **Gemini Free-Tier Data Usage & Quota Limits**: When running on a Gemini free-tier API key, submitted prompts and retrieved document excerpts may be used by Google to improve products (noted in the upload UI), and free-tier RPM/RPD limits can surface transient `429`/`503` responses.
+3. **Indirect Prompt Injection**: Adversarial instructions inside uploaded documents are isolated inside escaped `<document_excerpt>` delimiters with zero model tools—this reduces injection risk, rather than eliminating it completely.
+4. **Database Backup Retention After Delete**: Application-level deletion removes files, chunks, vectors, and quoting messages immediately from active tables and disk, but managed database backups/snapshots (such as Neon point-in-time recovery) can retain deleted rows until backup retention expires.
+5. **Free Hosting Cold Starts & Ephemeral Disk**: Render's free tier sleeps after ~15 minutes of inactivity (causing ~30–60s cold starts), and without a persistent disk mount, raw files in `/tmp/uploads` reset on container restart while chunks and embeddings persist in Neon.
+6. **Scanned Image-Only PDFs**: Because `PdfPig` extracts embedded text without OCR, scanned PDFs return a `400` ("No extractable text found").
 
 ---
 
 ## Supporting Docs
+
 - Rules & AI setup: [AGENTS.md](AGENTS.md) and [AI_SETUP.md](AI_SETUP.md)
-- Demo walkthrough: [DEMO_SCRIPT.md](DEMO_SCRIPT.md)
