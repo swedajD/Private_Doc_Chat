@@ -264,11 +264,15 @@ public static class ChatEndpoints
             {
                 result = await ragService.AskAsync(userId, chatId, question, ct);
             }
-            catch (GeminiTransientException)
+            catch (GeminiTransientException ex)
             {
-                return Results.Json(
-                    new { error = "AI model service is temporarily busy (503). Please try again in a moment." },
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
+                var statusCode = ex.StatusCode == StatusCodes.Status429TooManyRequests
+                    ? StatusCodes.Status429TooManyRequests
+                    : StatusCodes.Status503ServiceUnavailable;
+                var message = ex.StatusCode == StatusCodes.Status429TooManyRequests
+                    ? "AI model rate limit or daily free-tier quota reached (429). Please try again shortly."
+                    : "AI model service is temporarily busy (503). Please try again in a moment.";
+                return Results.Json(new { error = message }, statusCode: statusCode);
             }
 
             var now = DateTimeOffset.UtcNow;

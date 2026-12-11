@@ -1009,6 +1009,9 @@ export default function App() {
                 Vault · {activeChat?.title ?? 'Chat'}
               </h2>
               <p className="text-[11px] text-slate-400 mt-0.5">.txt, .md, or .pdf · max 10 MB</p>
+              <p className="text-[10px] text-amber-700/90 mt-1">
+                Note: Gemini free-tier API calls may be used by Google to improve products.
+              </p>
             </div>
 
             <form onSubmit={handleUpload} className="space-y-2.5">

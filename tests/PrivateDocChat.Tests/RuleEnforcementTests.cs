@@ -504,7 +504,7 @@ public sealed class RuleEnforcementTests
         using var httpClient = new HttpClient(handler);
         var geminiClient = new GeminiRestClient(
             httpClient,
-            Options.Create(new GeminiOptions { ApiKey = "test-key" }),
+            Options.Create(new GeminiOptions { ApiKey = "test-key", FallbackChatModel = string.Empty }),
             NullLogger<GeminiRestClient>.Instance);
 
         var reply = await geminiClient.GenerateGroundedAnswerAsync(
@@ -514,6 +514,50 @@ public sealed class RuleEnforcementTests
 
         Assert.Equal(2, attempts);
         Assert.Equal("answered", reply.Status);
+
+        // Falls back to secondary model when primary model returns 503 on all attempts
+        var requestedUrls = new List<string>();
+        var fallbackHandler = new StubHttpMessageHandler(req =>
+        {
+            var url = req.RequestUri!.ToString();
+            requestedUrls.Add(url);
+            if (url.Contains("gemini-3.8-flash", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            }
+
+            var modelJson = JsonSerializer.Serialize(new
+            {
+                status = "answered",
+                answer = "Confirmed via fallback.",
+                citations = new[] { new { chunkId = Guid.Empty.ToString(), quote = "Confirmed fact" } }
+            });
+            var geminiResp = JsonSerializer.Serialize(new
+            {
+                candidates = new[]
+                {
+                    new { content = new { parts = new[] { new { text = modelJson } } } }
+                }
+            });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(geminiResp, Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var fallbackHttp = new HttpClient(fallbackHandler);
+        var fallbackClient = new GeminiRestClient(
+            fallbackHttp,
+            Options.Create(new GeminiOptions { ApiKey = "test-key", ChatModel = "gemini-3.8-flash", FallbackChatModel = "gemini-3.6-flash" }),
+            NullLogger<GeminiRestClient>.Instance);
+
+        var fallbackReply = await fallbackClient.GenerateGroundedAnswerAsync(
+            "Check?",
+            [new RetrievedChunkForPrompt(Guid.Empty, Guid.NewGuid(), "Doc", 1, "Confirmed fact")],
+            CancellationToken.None);
+
+        Assert.Equal("answered", fallbackReply.Status);
+        Assert.Contains(requestedUrls, u => u.Contains("gemini-3.6-flash", StringComparison.Ordinal));
 
         using var factory = new TestWebAppFactory();
         using var client = CreateCookieClient(factory);

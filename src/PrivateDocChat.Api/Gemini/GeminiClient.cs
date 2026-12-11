@@ -12,7 +12,7 @@ public sealed class GeminiOptions
     public string ApiKey { get; set; } = string.Empty;
     public string BaseUrl { get; set; } = "https://generativelanguage.googleapis.com/v1beta";
     public string ChatModel { get; set; } = "gemini-3.8-flash";
-    public string FallbackChatModel { get; set; } = string.Empty;
+    public string FallbackChatModel { get; set; } = "gemini-3.6-flash,gemini-3.5-flash-lite";
     public string EmbeddingModel { get; set; } = "gemini-embedding-2";
     public int EmbeddingDimensions { get; set; } = 768;
 }
@@ -80,7 +80,7 @@ public sealed class GeminiRestClient(
             outputDimensionality = opts.EmbeddingDimensions
         }, JsonOptions);
 
-        using var response = await SendWithRetryAsync(url, payloadJson, opts.ApiKey, "embedContent", ct);
+        using var response = await SendWithRetryAsync(url, payloadJson, opts.ApiKey, "embedContent", hasFallback: false, ct);
 
         var body = await response.Content.ReadFromJsonAsync<EmbedContentResponse>(JsonOptions, ct);
         var values = body?.Embedding?.Values;
@@ -101,18 +101,45 @@ public sealed class GeminiRestClient(
         RequireApiKey(opts.ApiKey);
 
         var jsonPayload = BuildGenerateContentJson(question, chunks);
-        var primaryUrl = $"{opts.BaseUrl.TrimEnd('/')}/models/{opts.ChatModel}:generateContent";
-
-        HttpResponseMessage response;
-        try
+        var modelsToTry = new List<string> { opts.ChatModel.Trim() };
+        if (!string.IsNullOrWhiteSpace(opts.FallbackChatModel))
         {
-            response = await SendWithRetryAsync(primaryUrl, jsonPayload, opts.ApiKey, "generateContent", ct);
+            foreach (var candidate in opts.FallbackChatModel.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!modelsToTry.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+                {
+                    modelsToTry.Add(candidate);
+                }
+            }
         }
-        catch (GeminiTransientException) when (!string.IsNullOrWhiteSpace(opts.FallbackChatModel))
+
+        HttpResponseMessage? response = null;
+        GeminiTransientException? lastTransient = null;
+        for (var i = 0; i < modelsToTry.Count; i++)
         {
-            var fallbackUrl = $"{opts.BaseUrl.TrimEnd('/')}/models/{opts.FallbackChatModel.Trim()}:generateContent";
-            logger.LogWarning("Primary chat model unavailable; trying configured fallback model.");
-            response = await SendWithRetryAsync(fallbackUrl, jsonPayload, opts.ApiKey, "generateContent", ct);
+            var model = modelsToTry[i];
+            var url = $"{opts.BaseUrl.TrimEnd('/')}/models/{model}:generateContent";
+            var hasMoreFallbacks = i < modelsToTry.Count - 1;
+            try
+            {
+                response = await SendWithRetryAsync(url, jsonPayload, opts.ApiKey, "generateContent", hasMoreFallbacks, ct);
+                break;
+            }
+            catch (GeminiTransientException ex) when (i < modelsToTry.Count - 1)
+            {
+                lastTransient = ex;
+                logger.LogWarning("Model {Model} unavailable (HTTP {StatusCode}); trying fallback model.", model, ex.StatusCode);
+            }
+            catch (InvalidOperationException) when (i > 0 && i < modelsToTry.Count - 1)
+            {
+                // If an intermediate fallback model is unavailable on a key (e.g., 404), continue to the next fallback.
+                logger.LogWarning("Fallback model {Model} failed; trying next fallback model.", model);
+            }
+        }
+
+        if (response is null)
+        {
+            throw lastTransient ?? new GeminiTransientException(StatusCodes.Status503ServiceUnavailable, "generateContent");
         }
 
         using (response)
@@ -145,9 +172,10 @@ public sealed class GeminiRestClient(
         string jsonPayload,
         string apiKey,
         string operation,
+        bool hasFallback,
         CancellationToken ct)
     {
-        const int maxAttempts = 3;
+        var maxAttempts = hasFallback ? 2 : 3;
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, url)
@@ -186,7 +214,8 @@ public sealed class GeminiRestClient(
                 attempt,
                 maxAttempts);
 
-            if (attempt == maxAttempts)
+            // Don't burn retries on a 429 quota error when another fallback model can be tried immediately.
+            if (attempt == maxAttempts || (hasFallback && status == (int)HttpStatusCode.TooManyRequests))
             {
                 throw new GeminiTransientException(status, operation);
             }
