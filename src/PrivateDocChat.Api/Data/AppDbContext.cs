@@ -16,6 +16,7 @@ public sealed class AppDbContext(
     private readonly ICurrentUserAccessor _currentUser = currentUser;
 
     public DbSet<User> Users => Set<User>();
+    public DbSet<Chat> Chats => Set<Chat>();
     public DbSet<Document> Documents => Set<Document>();
     public DbSet<DocumentVersion> DocumentVersions => Set<DocumentVersion>();
     public DbSet<DocumentChunk> DocumentChunks => Set<DocumentChunk>();
@@ -41,17 +42,36 @@ public sealed class AppDbContext(
             e.HasIndex(x => x.Email).IsUnique();
         });
 
+        modelBuilder.Entity<Chat>(e =>
+        {
+            e.ToTable("chats");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).HasColumnName("id");
+            e.Property(x => x.UserId).HasColumnName("user_id");
+            e.Property(x => x.Title).HasColumnName("title").IsRequired().HasMaxLength(200);
+            e.Property(x => x.CreatedAt).HasColumnName("created_at");
+            e.Property(x => x.UpdatedAt).HasColumnName("updated_at");
+            e.HasIndex(x => x.UserId);
+            e.HasQueryFilter(x => _currentUser.UserId != null && x.UserId == _currentUser.UserId);
+        });
+
         modelBuilder.Entity<Document>(e =>
         {
             e.ToTable("documents");
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).HasColumnName("id");
             e.Property(x => x.UserId).HasColumnName("user_id");
+            e.Property(x => x.ChatId).HasColumnName("chat_id");
             e.Property(x => x.Title).HasColumnName("title").IsRequired().HasMaxLength(300);
             e.Property(x => x.CurrentVersionId).HasColumnName("current_version_id");
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
             e.Property(x => x.UpdatedAt).HasColumnName("updated_at");
             e.HasIndex(x => x.UserId);
+            e.HasIndex(x => new { x.UserId, x.ChatId });
+            e.HasOne(x => x.Chat)
+                .WithMany(c => c.Documents)
+                .HasForeignKey(x => x.ChatId)
+                .OnDelete(DeleteBehavior.Cascade);
             e.HasQueryFilter(x => _currentUser.UserId != null && x.UserId == _currentUser.UserId);
         });
 
@@ -62,6 +82,7 @@ public sealed class AppDbContext(
             e.Property(x => x.Id).HasColumnName("id");
             e.Property(x => x.DocumentId).HasColumnName("document_id");
             e.Property(x => x.UserId).HasColumnName("user_id");
+            e.Property(x => x.ChatId).HasColumnName("chat_id");
             e.Property(x => x.VersionNumber).HasColumnName("version_number");
             e.Property(x => x.FileName).HasColumnName("file_name").IsRequired().HasMaxLength(300);
             e.Property(x => x.ContentType).HasColumnName("content_type").IsRequired().HasMaxLength(150);
@@ -74,6 +95,7 @@ public sealed class AppDbContext(
                 .IsUnique()
                 .HasFilter(isNpgsql ? "is_current = true" : "is_current = 1");
             e.HasIndex(x => x.UserId);
+            e.HasIndex(x => new { x.UserId, x.ChatId });
             e.HasOne(x => x.Document)
                 .WithMany(d => d.Versions)
                 .HasForeignKey(x => x.DocumentId)
@@ -89,6 +111,7 @@ public sealed class AppDbContext(
             e.Property(x => x.DocumentId).HasColumnName("document_id");
             e.Property(x => x.DocumentVersionId).HasColumnName("document_version_id");
             e.Property(x => x.UserId).HasColumnName("user_id");
+            e.Property(x => x.ChatId).HasColumnName("chat_id");
             e.Property(x => x.ChunkIndex).HasColumnName("chunk_index");
             e.Property(x => x.Content).HasColumnName("content").IsRequired();
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
@@ -107,7 +130,7 @@ public sealed class AppDbContext(
             }
 
             e.HasIndex(x => x.UserId);
-            e.HasIndex(x => new { x.UserId, x.DocumentVersionId });
+            e.HasIndex(x => new { x.UserId, x.ChatId, x.DocumentVersionId });
             e.HasOne(x => x.DocumentVersion)
                 .WithMany(v => v.Chunks)
                 .HasForeignKey(x => x.DocumentVersionId)
@@ -121,11 +144,17 @@ public sealed class AppDbContext(
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).HasColumnName("id");
             e.Property(x => x.UserId).HasColumnName("user_id");
+            e.Property(x => x.ChatId).HasColumnName("chat_id");
             e.Property(x => x.Role).HasColumnName("role").IsRequired().HasMaxLength(32);
             e.Property(x => x.Content).HasColumnName("content").IsRequired();
             e.Property(x => x.IsNotFound).HasColumnName("is_not_found");
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
             e.HasIndex(x => x.UserId);
+            e.HasIndex(x => new { x.UserId, x.ChatId });
+            e.HasOne(x => x.Chat)
+                .WithMany(c => c.Messages)
+                .HasForeignKey(x => x.ChatId)
+                .OnDelete(DeleteBehavior.Cascade);
             e.HasQueryFilter(x => _currentUser.UserId != null && x.UserId == _currentUser.UserId);
         });
 
@@ -135,6 +164,7 @@ public sealed class AppDbContext(
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).HasColumnName("id");
             e.Property(x => x.UserId).HasColumnName("user_id");
+            e.Property(x => x.ChatId).HasColumnName("chat_id");
             e.Property(x => x.ChatMessageId).HasColumnName("chat_message_id");
             e.Property(x => x.DocumentId).HasColumnName("document_id");
             e.Property(x => x.DocumentVersionId).HasColumnName("document_version_id");
@@ -143,6 +173,7 @@ public sealed class AppDbContext(
             e.Property(x => x.VersionNumber).HasColumnName("version_number");
             e.Property(x => x.Quote).HasColumnName("quote").IsRequired();
             e.HasIndex(x => x.UserId);
+            e.HasIndex(x => new { x.UserId, x.ChatId });
             e.HasIndex(x => x.DocumentId);
             e.HasOne(x => x.ChatMessage)
                 .WithMany(m => m.Citations)

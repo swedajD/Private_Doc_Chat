@@ -8,6 +8,7 @@ namespace PrivateDocChat.Api.Documents;
 
 public sealed record DocumentSummaryDto(
     Guid Id,
+    Guid ChatId,
     string Title,
     int CurrentVersionNumber,
     string FileName,
@@ -20,33 +21,40 @@ public static class DocumentEndpoints
 {
     public static IEndpointRouteBuilder MapDocumentEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/documents").RequireAuthorization();
+        var group = app.MapGroup("/api/chats/{chatId:guid}/documents").RequireAuthorization();
 
         group.MapGet("/", async (
+            Guid chatId,
             ICurrentUserAccessor currentUser,
             AppDbContext db,
             CancellationToken ct) =>
         {
             var userId = currentUser.GetRequiredUserId();
+            var ownsChat = await db.Chats.AnyAsync(c => c.Id == chatId && c.UserId == userId, ct);
+            if (!ownsChat)
+            {
+                return Results.NotFound();
+            }
 
             var docs = await db.Documents
                 .AsNoTracking()
-                .Where(d => d.UserId == userId)
+                .Where(d => d.UserId == userId && d.ChatId == chatId)
                 .OrderByDescending(d => d.UpdatedAt)
                 .Select(d => new
                 {
                     d.Id,
+                    d.ChatId,
                     d.Title,
                     d.CreatedAt,
                     d.UpdatedAt,
                     CurrentVersion = d.Versions
-                        .Where(v => v.UserId == userId && v.IsCurrent)
+                        .Where(v => v.UserId == userId && v.ChatId == chatId && v.IsCurrent)
                         .Select(v => new
                         {
                             v.VersionNumber,
                             v.FileName,
                             v.ContentType,
-                            ChunkCount = v.Chunks.Count(c => c.UserId == userId)
+                            ChunkCount = v.Chunks.Count(c => c.UserId == userId && c.ChatId == chatId)
                         })
                         .FirstOrDefault()
                 })
@@ -56,6 +64,7 @@ public static class DocumentEndpoints
                 .Where(d => d.CurrentVersion is not null)
                 .Select(d => new DocumentSummaryDto(
                     d.Id,
+                    d.ChatId,
                     d.Title,
                     d.CurrentVersion!.VersionNumber,
                     d.CurrentVersion.FileName,
@@ -69,6 +78,7 @@ public static class DocumentEndpoints
         });
 
         group.MapPost("/", async (
+            Guid chatId,
             HttpRequest request,
             ICurrentUserAccessor currentUser,
             AppDbContext db,
@@ -79,6 +89,12 @@ public static class DocumentEndpoints
         {
             var logger = loggerFactory.CreateLogger("PrivateDocChat.Documents");
             var userId = currentUser.GetRequiredUserId();
+
+            var chat = await db.Chats.FirstOrDefaultAsync(c => c.Id == chatId && c.UserId == userId, ct);
+            if (chat is null)
+            {
+                return Results.NotFound();
+            }
 
             if (!request.HasFormContentType)
             {
@@ -146,6 +162,7 @@ public static class DocumentEndpoints
                 {
                     Id = docId,
                     UserId = userId,
+                    ChatId = chatId,
                     Title = title.Length > 300 ? title[..300] : title,
                     CurrentVersionId = versionId,
                     CreatedAt = now,
@@ -157,6 +174,7 @@ public static class DocumentEndpoints
                     Id = versionId,
                     DocumentId = docId,
                     UserId = userId,
+                    ChatId = chatId,
                     VersionNumber = 1,
                     FileName = safeFileName.Length > 300 ? safeFileName[..300] : safeFileName,
                     ContentType = string.IsNullOrWhiteSpace(file.ContentType) ? "application/octet-stream" : file.ContentType,
@@ -172,6 +190,7 @@ public static class DocumentEndpoints
                     DocumentId = docId,
                     DocumentVersionId = versionId,
                     UserId = userId,
+                    ChatId = chatId,
                     ChunkIndex = idx,
                     Content = chunkText,
                     Embedding = new Vector(embeddings[idx]),
@@ -181,14 +200,16 @@ public static class DocumentEndpoints
                 db.Documents.Add(doc);
                 db.DocumentVersions.Add(version);
                 db.DocumentChunks.AddRange(chunkEntities);
+                chat.UpdatedAt = now;
 
                 await db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
 
-                logger.LogInformation("Created document {DocumentId} with {ChunkCount} chunks.", doc.Id, chunkEntities.Count);
+                logger.LogInformation("Created document {DocumentId} in chat {ChatId} with {ChunkCount} chunks.", doc.Id, chatId, chunkEntities.Count);
 
-                return Results.Created($"/api/documents/{doc.Id}", new DocumentSummaryDto(
+                return Results.Created($"/api/chats/{chatId}/documents/{doc.Id}", new DocumentSummaryDto(
                     doc.Id,
+                    doc.ChatId,
                     doc.Title,
                     version.VersionNumber,
                     version.FileName,
@@ -205,6 +226,7 @@ public static class DocumentEndpoints
         }).DisableAntiforgery();
 
         group.MapPost("/{id:guid}/versions", async (
+            Guid chatId,
             Guid id,
             HttpRequest request,
             ICurrentUserAccessor currentUser,
@@ -218,9 +240,15 @@ public static class DocumentEndpoints
             var userId = currentUser.GetRequiredUserId();
 
             var doc = await db.Documents
-                .FirstOrDefaultAsync(d => d.Id == id && d.UserId == userId, ct);
+                .FirstOrDefaultAsync(d => d.Id == id && d.ChatId == chatId && d.UserId == userId, ct);
 
             if (doc is null)
+            {
+                return Results.NotFound();
+            }
+
+            var chat = await db.Chats.FirstOrDefaultAsync(c => c.Id == chatId && c.UserId == userId, ct);
+            if (chat is null)
             {
                 return Results.NotFound();
             }
@@ -277,7 +305,7 @@ public static class DocumentEndpoints
                 await using var tx = await db.Database.BeginTransactionAsync(ct);
 
                 var previousVersions = await db.DocumentVersions
-                    .Where(v => v.DocumentId == doc.Id && v.UserId == userId)
+                    .Where(v => v.DocumentId == doc.Id && v.ChatId == chatId && v.UserId == userId)
                     .ToListAsync(ct);
 
                 var nextVersionNumber = previousVersions.Count == 0
@@ -296,6 +324,7 @@ public static class DocumentEndpoints
                     Id = newVersionId,
                     DocumentId = doc.Id,
                     UserId = userId,
+                    ChatId = chatId,
                     VersionNumber = nextVersionNumber,
                     FileName = safeFileName.Length > 300 ? safeFileName[..300] : safeFileName,
                     ContentType = string.IsNullOrWhiteSpace(file.ContentType) ? "application/octet-stream" : file.ContentType,
@@ -311,6 +340,7 @@ public static class DocumentEndpoints
                     DocumentId = doc.Id,
                     DocumentVersionId = newVersionId,
                     UserId = userId,
+                    ChatId = chatId,
                     ChunkIndex = idx,
                     Content = chunkText,
                     Embedding = new Vector(embeddings[idx]),
@@ -321,18 +351,21 @@ public static class DocumentEndpoints
                 db.DocumentChunks.AddRange(chunkEntities);
                 doc.CurrentVersionId = newVersionId;
                 doc.UpdatedAt = now;
+                chat.UpdatedAt = now;
 
                 await db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
 
                 logger.LogInformation(
-                    "Uploaded version {VersionNumber} for document {DocumentId} with {ChunkCount} chunks.",
+                    "Uploaded version {VersionNumber} for document {DocumentId} in chat {ChatId} with {ChunkCount} chunks.",
                     newVersion.VersionNumber,
                     doc.Id,
+                    chatId,
                     chunkEntities.Count);
 
                 return Results.Ok(new DocumentSummaryDto(
                     doc.Id,
+                    doc.ChatId,
                     doc.Title,
                     newVersion.VersionNumber,
                     newVersion.FileName,
@@ -349,6 +382,7 @@ public static class DocumentEndpoints
         }).DisableAntiforgery();
 
         group.MapDelete("/{id:guid}", async (
+            Guid chatId,
             Guid id,
             ICurrentUserAccessor currentUser,
             AppDbContext db,
@@ -359,7 +393,7 @@ public static class DocumentEndpoints
             var userId = currentUser.GetRequiredUserId();
 
             var doc = await db.Documents
-                .FirstOrDefaultAsync(d => d.Id == id && d.UserId == userId, ct);
+                .FirstOrDefaultAsync(d => d.Id == id && d.ChatId == chatId && d.UserId == userId, ct);
 
             if (doc is null)
             {
@@ -367,14 +401,14 @@ public static class DocumentEndpoints
             }
 
             var storagePaths = await db.DocumentVersions
-                .Where(v => v.DocumentId == id && v.UserId == userId)
+                .Where(v => v.DocumentId == id && v.ChatId == chatId && v.UserId == userId)
                 .Select(v => v.StoragePath)
                 .ToListAsync(ct);
 
             await using var tx = await db.Database.BeginTransactionAsync(ct);
 
             var quotingMessageIds = await db.MessageCitations
-                .Where(c => c.UserId == userId && c.DocumentId == id)
+                .Where(c => c.UserId == userId && c.ChatId == chatId && c.DocumentId == id)
                 .Select(c => c.ChatMessageId)
                 .Distinct()
                 .ToListAsync(ct);
@@ -382,23 +416,23 @@ public static class DocumentEndpoints
             if (quotingMessageIds.Count > 0)
             {
                 var citationsToRemove = await db.MessageCitations
-                    .Where(c => c.UserId == userId && quotingMessageIds.Contains(c.ChatMessageId))
+                    .Where(c => c.UserId == userId && c.ChatId == chatId && quotingMessageIds.Contains(c.ChatMessageId))
                     .ToListAsync(ct);
                 db.MessageCitations.RemoveRange(citationsToRemove);
 
                 var messagesToRemove = await db.ChatMessages
-                    .Where(m => m.UserId == userId && quotingMessageIds.Contains(m.Id))
+                    .Where(m => m.UserId == userId && m.ChatId == chatId && quotingMessageIds.Contains(m.Id))
                     .ToListAsync(ct);
                 db.ChatMessages.RemoveRange(messagesToRemove);
             }
 
             var chunksToRemove = await db.DocumentChunks
-                .Where(c => c.UserId == userId && c.DocumentId == id)
+                .Where(c => c.UserId == userId && c.ChatId == chatId && c.DocumentId == id)
                 .ToListAsync(ct);
             db.DocumentChunks.RemoveRange(chunksToRemove);
 
             var versionsToRemove = await db.DocumentVersions
-                .Where(v => v.UserId == userId && v.DocumentId == id)
+                .Where(v => v.UserId == userId && v.ChatId == chatId && v.DocumentId == id)
                 .ToListAsync(ct);
             db.DocumentVersions.RemoveRange(versionsToRemove);
 
@@ -408,7 +442,7 @@ public static class DocumentEndpoints
             await tx.CommitAsync(ct);
 
             DocumentFileStore.DeleteFiles(storagePaths);
-            logger.LogInformation("Deleted document {DocumentId} and {FileCount} stored version files.", id, storagePaths.Count);
+            logger.LogInformation("Deleted document {DocumentId} in chat {ChatId} and {FileCount} stored version files.", id, chatId, storagePaths.Count);
 
             return Results.NoContent();
         });

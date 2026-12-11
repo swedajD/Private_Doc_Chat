@@ -2,15 +2,20 @@ import { DragEvent, FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useSta
 import {
   AuthUser,
   ChatMessage,
+  ChatSummary,
   DocumentSummary,
   askQuestion,
+  createChat,
+  deleteChat,
   deleteDocument,
   getMe,
   listChatMessages,
+  listChats,
   listDocuments,
   login,
   logout,
   register,
+  renameChat,
   uploadDocument,
   uploadNewVersion,
 } from './api';
@@ -42,6 +47,14 @@ function ShieldCheckIcon({ className = 'w-4 h-4' }: { className?: string }) {
         d="M9.661 2.237a.531.531 0 0 1 .678 0 11.947 11.947 0 0 0 7.078 2.749.5.5 0 0 1 .479.425c.069.52.104 1.05.104 1.59 0 5.162-3.26 9.563-7.834 11.256a.48.48 0 0 1-.332 0C5.26 16.564 2 12.163 2 7c0-.538.035-1.069.104-1.589a.5.5 0 0 1 .48-.425 11.947 11.947 0 0 0 7.077-2.75Zm4.196 5.954a.75.75 0 0 0-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 1 0-1.06 1.061l2.5 2.5a.75.75 0 0 0 1.137-.089l4-5.5Z"
         clipRule="evenodd"
       />
+    </svg>
+  );
+}
+
+function PlusIcon({ className = 'w-4 h-4' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 20 20" fill="currentColor" className={className} aria-hidden="true">
+      <path d="M10.75 4.75a.75.75 0 0 0-1.5 0v4.5h-4.5a.75.75 0 0 0 0 1.5h4.5v4.5a.75.75 0 0 0 1.5 0v-4.5h4.5a.75.75 0 0 0 0-1.5h-4.5v-4.5Z" />
     </svg>
   );
 }
@@ -83,8 +96,18 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
+  const [chats, setChats] = useState<ChatSummary[]>([]);
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [chatsLoadError, setChatsLoadError] = useState<string | null>(null);
+  const [creatingChat, setCreatingChat] = useState(false);
+  const [renamingChatId, setRenamingChatId] = useState<string | null>(null);
+  const [renameText, setRenameText] = useState('');
+  const [confirmDeleteChatId, setConfirmDeleteChatId] = useState<string | null>(null);
+  const [deletingChatId, setDeletingChatId] = useState<string | null>(null);
+
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loadingChatData, setLoadingChatData] = useState(false);
   const [docSearch, setDocSearch] = useState('');
   const [docError, setDocError] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
@@ -95,9 +118,9 @@ export default function App() {
   const [uploading, setUploading] = useState(false);
   const [replacingDocId, setReplacingDocId] = useState<string | null>(null);
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [mobileVaultOpen, setMobileVaultOpen] = useState(false);
+  const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<string | null>(null);
 
+  const [mobilePanel, setMobilePanel] = useState<'chats' | 'chat' | 'docs'>('chat');
   const [question, setQuestion] = useState('');
   const [asking, setAsking] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -115,17 +138,34 @@ export default function App() {
 
   useEffect(() => {
     if (!user) {
+      setChats([]);
+      setActiveChatId(null);
       setDocuments([]);
       setMessages([]);
       return;
     }
 
-    refreshWorkspace();
+    void initializeChats();
   }, [user]);
+
+  useEffect(() => {
+    if (!user || !activeChatId) {
+      setDocuments([]);
+      setMessages([]);
+      return;
+    }
+
+    void loadActiveChatData(activeChatId);
+  }, [user, activeChatId]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, asking]);
+
+  const activeChat = useMemo(
+    () => chats.find((c) => c.id === activeChatId) ?? null,
+    [chats, activeChatId],
+  );
 
   const filteredDocuments = useMemo(() => {
     const q = docSearch.trim().toLowerCase();
@@ -140,13 +180,49 @@ export default function App() {
     [documents],
   );
 
-  async function refreshWorkspace() {
+  async function initializeChats() {
+    setChatsLoadError(null);
     try {
-      const [docs, msgs] = await Promise.all([listDocuments(), listChatMessages()]);
+      let existing = await listChats();
+      if (existing.length === 0) {
+        const first = await createChat('General');
+        existing = [first];
+      }
+      setChats(existing);
+      setActiveChatId((curr) =>
+        curr && existing.some((c) => c.id === curr) ? curr : existing[0].id,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load chats';
+      setChatsLoadError(msg);
+      setChatError(msg);
+    }
+  }
+
+  async function refreshChats(selectChatId?: string) {
+    const latest = await listChats();
+    setChats(latest);
+    if (selectChatId) {
+      setActiveChatId(selectChatId);
+    } else if (latest.length > 0 && (!activeChatId || !latest.some((c) => c.id === activeChatId))) {
+      setActiveChatId(latest[0].id);
+    } else if (latest.length === 0) {
+      setActiveChatId(null);
+    }
+  }
+
+  async function loadActiveChatData(chatId: string) {
+    setLoadingChatData(true);
+    setDocError(null);
+    setChatError(null);
+    try {
+      const [docs, msgs] = await Promise.all([listDocuments(chatId), listChatMessages(chatId)]);
       setDocuments(docs);
       setMessages(msgs);
     } catch (err) {
-      setDocError(err instanceof Error ? err.message : 'Failed to load workspace');
+      setChatError(err instanceof Error ? err.message : 'Failed to load chat data');
+    } finally {
+      setLoadingChatData(false);
     }
   }
 
@@ -171,6 +247,61 @@ export default function App() {
     setUser(null);
   }
 
+  async function handleCreateChat() {
+    if (creatingChat) return;
+    setCreatingChat(true);
+    setChatError(null);
+    try {
+      const nextNum = chats.length + 1;
+      const created = await createChat(`Chat ${nextNum}`);
+      await refreshChats(created.id);
+      setSelectedFile(null);
+      setTitle('');
+      setDocSearch('');
+      setMobilePanel('chat');
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : 'Could not create chat');
+    } finally {
+      setCreatingChat(false);
+    }
+  }
+
+  async function handleRenameSubmit(chatId: string) {
+    const trimmed = renameText.trim();
+    if (!trimmed) {
+      setRenamingChatId(null);
+      return;
+    }
+    try {
+      await renameChat(chatId, trimmed);
+      setRenamingChatId(null);
+      await refreshChats();
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : 'Could not rename chat');
+    }
+  }
+
+  async function handleDeleteChat(chatId: string) {
+    setDeletingChatId(chatId);
+    try {
+      await deleteChat(chatId);
+      setConfirmDeleteChatId(null);
+      let remaining = await listChats();
+      if (remaining.length === 0) {
+        const fresh = await createChat('General');
+        remaining = [fresh];
+      }
+      setChats(remaining);
+      if (activeChatId === chatId) {
+        setActiveChatId(remaining[0].id);
+      }
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : 'Could not delete chat');
+    } finally {
+      setDeletingChatId(null);
+    }
+  }
+
   function handleDrop(e: DragEvent<HTMLDivElement>) {
     e.preventDefault();
     setIsDragging(false);
@@ -183,15 +314,21 @@ export default function App() {
 
   async function handleUpload(e: FormEvent) {
     e.preventDefault();
-    if (!selectedFile) return;
+    if (!selectedFile || uploading) return;
     setDocError(null);
     setUploading(true);
     try {
-      await uploadDocument(selectedFile, title);
+      let targetChatId = activeChatId;
+      if (!targetChatId) {
+        const created = await createChat('General');
+        targetChatId = created.id;
+        await refreshChats(targetChatId);
+      }
+      await uploadDocument(targetChatId, selectedFile, title);
       setTitle('');
       setSelectedFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
-      await refreshWorkspace();
+      await Promise.all([loadActiveChatData(targetChatId), refreshChats(targetChatId)]);
     } catch (err) {
       setDocError(err instanceof Error ? err.message : 'Upload failed');
     } finally {
@@ -205,11 +342,11 @@ export default function App() {
   }
 
   async function handleVersionSelected(file: File | undefined) {
-    if (!file || !replacingDocId) return;
+    if (!file || !replacingDocId || !activeChatId) return;
     setDocError(null);
     try {
-      await uploadNewVersion(replacingDocId, file);
-      await refreshWorkspace();
+      await uploadNewVersion(activeChatId, replacingDocId, file);
+      await Promise.all([loadActiveChatData(activeChatId), refreshChats()]);
     } catch (err) {
       setDocError(err instanceof Error ? err.message : 'Version upload failed');
     } finally {
@@ -218,13 +355,14 @@ export default function App() {
     }
   }
 
-  async function handleDelete(docId: string) {
+  async function handleDeleteDoc(docId: string) {
+    if (!activeChatId) return;
     setDocError(null);
     setDeletingDocId(docId);
     try {
-      await deleteDocument(docId);
-      setConfirmDeleteId(null);
-      await refreshWorkspace();
+      await deleteDocument(activeChatId, docId);
+      setConfirmDeleteDocId(null);
+      await Promise.all([loadActiveChatData(activeChatId), refreshChats()]);
     } catch (err) {
       setDocError(err instanceof Error ? err.message : 'Delete failed');
     } finally {
@@ -234,12 +372,13 @@ export default function App() {
 
   async function submitQuestion(text: string) {
     const trimmed = text.trim();
-    if (!trimmed || asking) return;
+    if (!trimmed || asking || !activeChatId) return;
     setChatError(null);
     setAsking(true);
 
     const optimisticUserMsg: ChatMessage = {
       id: `temp-${Date.now()}`,
+      chatId: activeChatId,
       role: 'user',
       content: trimmed,
       isNotFound: false,
@@ -250,12 +389,12 @@ export default function App() {
     setQuestion('');
 
     try {
-      await askQuestion(trimmed);
-      const latest = await listChatMessages();
+      await askQuestion(activeChatId, trimmed);
+      const [latest] = await Promise.all([listChatMessages(activeChatId), refreshChats()]);
       setMessages(latest);
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Chat request failed');
-      const latest = await listChatMessages().catch(() => null);
+      const latest = await listChatMessages(activeChatId).catch(() => null);
       if (latest) setMessages(latest);
     } finally {
       setAsking(false);
@@ -418,16 +557,8 @@ export default function App() {
 
   return (
     <div className="h-screen flex flex-col bg-slate-50">
-      <header className="h-14 shrink-0 border-b border-slate-200/90 bg-white/95 backdrop-blur px-4 md:px-6 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={() => setMobileVaultOpen((v) => !v)}
-            className="md:hidden rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-          >
-            Docs ({documents.length})
-          </button>
-
+      <header className="h-14 shrink-0 border-b border-slate-200/90 bg-white/95 backdrop-blur px-4 md:px-5 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center shrink-0">
             <ShieldCheckIcon className="w-4 h-4 text-emerald-400" />
           </div>
@@ -442,13 +573,7 @@ export default function App() {
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
-          <div className="hidden lg:flex items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600 tabular-nums">
-            <span>{documents.length} docs</span>
-            <span className="text-slate-300">·</span>
-            <span>{totalChunks} chunks</span>
-          </div>
-
+        <div className="flex items-center gap-2.5">
           <div className="flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 pl-1.5 pr-3 py-1">
             <span className="w-5 h-5 rounded-full bg-slate-900 text-white text-[10px] font-semibold flex items-center justify-center">
               {userInitial}
@@ -468,245 +593,240 @@ export default function App() {
         </div>
       </header>
 
-      <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[360px_1fr] relative">
+      {/* Mobile navigation tabs */}
+      {chatsLoadError && (
+        <div className="bg-rose-50 border-b border-rose-200 px-4 py-2 text-xs text-rose-700 flex items-center justify-between gap-3">
+          <span>
+            Could not load chats ({chatsLoadError}). Make sure the API is restarted and database is reachable.
+          </span>
+          <button
+            type="button"
+            onClick={() => void initializeChats()}
+            className="shrink-0 rounded-md bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-700 cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+      <div className="md:hidden grid grid-cols-3 border-b border-slate-200 bg-white text-xs font-medium">
+        <button
+          type="button"
+          onClick={() => setMobilePanel('chats')}
+          className={`py-2.5 border-b-2 transition ${
+            mobilePanel === 'chats'
+              ? 'border-slate-900 text-slate-900'
+              : 'border-transparent text-slate-500'
+          }`}
+        >
+          Chats ({chats.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePanel('chat')}
+          className={`py-2.5 border-b-2 transition ${
+            mobilePanel === 'chat'
+              ? 'border-slate-900 text-slate-900'
+              : 'border-transparent text-slate-500'
+          }`}
+        >
+          Chat
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePanel('docs')}
+          className={`py-2.5 border-b-2 transition ${
+            mobilePanel === 'docs'
+              ? 'border-slate-900 text-slate-900'
+              : 'border-transparent text-slate-500'
+          }`}
+        >
+          Docs ({documents.length})
+        </button>
+      </div>
+
+      <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[248px_1fr_330px]">
+        {/* Left: Chats sidebar */}
         <aside
           className={`${
-            mobileVaultOpen ? 'flex absolute inset-0 z-20' : 'hidden md:flex'
-          } border-r border-slate-200/90 bg-white flex-col min-h-0`}
+            mobilePanel === 'chats' ? 'flex' : 'hidden md:flex'
+          } border-r border-slate-200/90 bg-slate-100/70 flex-col min-h-0`}
         >
-          <div className="p-4 border-b border-slate-200/80 space-y-3">
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                  Document Vault
-                </h2>
-                <p className="text-[11px] text-slate-400 mt-0.5">.txt, .md, or .pdf · max 10 MB</p>
-              </div>
-              {mobileVaultOpen && (
-                <button
-                  type="button"
-                  onClick={() => setMobileVaultOpen(false)}
-                  className="md:hidden rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100"
-                >
-                  Close
-                </button>
-              )}
-            </div>
+          <div className="p-3.5 border-b border-slate-200/80">
+            <button
+              type="button"
+              onClick={() => void handleCreateChat()}
+              disabled={creatingChat}
+              className="w-full rounded-xl bg-slate-900 text-white py-2 px-3 text-xs font-medium hover:bg-slate-800 active:scale-[0.99] transition disabled:opacity-50 flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs"
+            >
+              {creatingChat ? <Spinner className="w-3.5 h-3.5" /> : <PlusIcon className="w-4 h-4" />}
+              <span>New Chat</span>
+            </button>
+          </div>
 
-            <form onSubmit={handleUpload} className="space-y-2.5">
-              <div
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setIsDragging(true);
-                }}
-                onDragLeave={() => setIsDragging(false)}
-                onDrop={handleDrop}
-                onClick={() => fileInputRef.current?.click()}
-                className={`rounded-xl border border-dashed p-3.5 text-center transition cursor-pointer ${
-                  isDragging
-                    ? 'border-slate-900 bg-slate-100/80'
-                    : selectedFile
-                      ? 'border-emerald-300 bg-emerald-50/40'
-                      : 'border-slate-300 bg-slate-50/60 hover:border-slate-400 hover:bg-slate-50'
-                }`}
-              >
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".txt,.md,.pdf"
-                  className="hidden"
-                  onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
-                />
-                {selectedFile ? (
-                  <div className="flex items-center justify-between gap-2 text-left">
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium text-slate-900 truncate">
-                        {selectedFile.name}
-                      </div>
-                      <div className="text-[11px] text-slate-500 tabular-nums">
-                        {formatBytes(selectedFile.size)}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSelectedFile(null);
-                        if (fileInputRef.current) fileInputRef.current.value = '';
+          <div className="px-3.5 pt-3 pb-1.5">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              Your Chats ({chats.length})
+            </span>
+          </div>
+
+          <div className="flex-1 overflow-y-auto px-2.5 pb-4 space-y-1">
+            {chats.map((chat) => {
+              const isActive = chat.id === activeChatId;
+              const isRenaming = renamingChatId === chat.id;
+              const isConfirmingDelete = confirmDeleteChatId === chat.id;
+
+              return (
+                <div
+                  key={chat.id}
+                  onClick={() => {
+                    if (!isRenaming && !isConfirmingDelete) {
+                      setActiveChatId(chat.id);
+                      setMobilePanel('chat');
+                    }
+                  }}
+                  className={`group rounded-xl px-3 py-2.5 transition cursor-pointer border ${
+                    isActive
+                      ? 'bg-white border-slate-200 shadow-2xs text-slate-900'
+                      : 'border-transparent hover:bg-white/70 text-slate-700'
+                  }`}
+                >
+                  {isRenaming ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleRenameSubmit(chat.id);
                       }}
-                      className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium text-slate-500 hover:bg-slate-200/70 hover:text-slate-800"
+                      onClick={(e) => e.stopPropagation()}
+                      className="flex items-center gap-1.5"
                     >
-                      Clear
-                    </button>
-                  </div>
-                ) : (
-                  <div className="flex flex-col items-center gap-1 text-slate-500">
-                    <UploadIcon className="w-4 h-4 text-slate-400" />
-                    <span className="text-xs font-medium text-slate-700">
-                      Drop file here or click to browse
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              <input
-                type="text"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder="Optional document title"
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900 transition"
-              />
-
-              <button
-                type="submit"
-                disabled={!selectedFile || uploading}
-                className="w-full rounded-xl bg-slate-900 text-white py-2 text-xs font-medium hover:bg-slate-800 active:scale-[0.99] transition disabled:opacity-45 flex items-center justify-center gap-2 cursor-pointer"
-              >
-                {uploading && <Spinner className="w-3.5 h-3.5" />}
-                <span>{uploading ? 'Chunking & embedding...' : 'Upload & Index'}</span>
-              </button>
-            </form>
-
-            {docError && (
-              <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-700 flex items-start justify-between gap-2">
-                <span>{docError}</span>
-                <button
-                  type="button"
-                  onClick={() => setDocError(null)}
-                  className="text-rose-500 hover:text-rose-800 font-medium"
-                >
-                  ×
-                </button>
-              </div>
-            )}
-          </div>
-
-          <input
-            ref={versionInputRef}
-            type="file"
-            accept=".txt,.md,.pdf"
-            className="hidden"
-            onChange={(e) => handleVersionSelected(e.target.files?.[0])}
-          />
-
-          <div className="px-4 pt-3 pb-2 flex items-center justify-between gap-2">
-            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Current Documents ({documents.length})
-            </h3>
-          </div>
-
-          {documents.length > 1 && (
-            <div className="px-4 pb-2">
-              <input
-                type="search"
-                value={docSearch}
-                onChange={(e) => setDocSearch(e.target.value)}
-                placeholder="Filter documents..."
-                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-400"
-              />
-            </div>
-          )}
-
-          <div className="flex-1 overflow-y-auto px-4 pb-4 space-y-2.5">
-            {documents.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-5 text-center my-2">
-                <p className="text-xs font-medium text-slate-600">Your vault is empty</p>
-                <p className="text-[11px] text-slate-400 mt-1">
-                  Upload a private document above to begin grounded Q&amp;A.
-                </p>
-              </div>
-            ) : filteredDocuments.length === 0 ? (
-              <p className="text-xs text-slate-500 py-4 text-center">No matching documents.</p>
-            ) : (
-              filteredDocuments.map((doc) => {
-                const badge = fileExtensionBadge(doc.fileName);
-                return (
-                  <div
-                    key={doc.id}
-                    className="group rounded-xl border border-slate-200/90 bg-white hover:border-slate-300 shadow-2xs p-3.5 space-y-2.5 transition"
-                  >
-                    <div className="flex items-start justify-between gap-2.5">
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className={`inline-flex items-center rounded border px-1.5 py-0.2 text-[10px] font-semibold tracking-wide ${badge.tone}`}
-                          >
-                            {badge.label}
-                          </span>
-                          <span className="font-medium text-sm text-slate-900 truncate">
-                            {doc.title}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-slate-500 truncate tabular-nums">
-                          {doc.fileName} · {doc.chunkCount} chunks
-                        </div>
+                      <input
+                        type="text"
+                        autoFocus
+                        maxLength={200}
+                        value={renameText}
+                        onChange={(e) => setRenameText(e.target.value)}
+                        onBlur={() => void handleRenameSubmit(chat.id)}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                      />
+                    </form>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium truncate">{chat.title}</span>
+                        <span className="shrink-0 rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 tabular-nums">
+                          {chat.documentCount}d
+                        </span>
                       </div>
-                      <span className="shrink-0 rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700 tabular-nums">
-                        v{doc.currentVersionNumber}
-                      </span>
-                    </div>
 
-                    <div className="flex items-center gap-2 pt-0.5">
-                      <button
-                        type="button"
-                        onClick={() => triggerVersionUpload(doc.id)}
-                        disabled={replacingDocId === doc.id}
-                        className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 hover:border-slate-300 transition disabled:opacity-50 cursor-pointer"
+                      <div
+                        className={`mt-1.5 flex items-center gap-2 text-[10px] ${
+                          isActive || isConfirmingDelete
+                            ? 'opacity-100'
+                            : 'opacity-0 group-hover:opacity-100'
+                        } transition`}
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        {replacingDocId === doc.id ? 'Updating...' : 'New Version'}
-                      </button>
-
-                      {confirmDeleteId === doc.id ? (
-                        <div className="flex items-center gap-1.5 ml-auto">
-                          <button
-                            type="button"
-                            onClick={() => handleDelete(doc.id)}
-                            disabled={deletingDocId === doc.id}
-                            className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-700 transition disabled:opacity-50 cursor-pointer"
-                          >
-                            {deletingDocId === doc.id ? 'Deleting...' : 'Confirm Delete'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100 cursor-pointer"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(doc.id)}
-                          className="ml-auto rounded-lg border border-transparent px-2.5 py-1 text-[11px] font-medium text-slate-500 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
-                        >
-                          Delete
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })
-            )}
+                        {isConfirmingDelete ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteChat(chat.id)}
+                              disabled={deletingChatId === chat.id}
+                              className="rounded bg-rose-600 px-2 py-0.5 font-medium text-white hover:bg-rose-700 cursor-pointer"
+                            >
+                              {deletingChatId === chat.id ? 'Deleting...' : 'Delete all'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteChatId(null)}
+                              className="rounded border border-slate-200 bg-white px-2 py-0.5 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRenamingChatId(chat.id);
+                                setRenameText(chat.title);
+                              }}
+                              className="text-slate-500 hover:text-slate-900 cursor-pointer"
+                            >
+                              Rename
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteChatId(chat.id)}
+                              className="text-slate-400 hover:text-rose-600 ml-auto cursor-pointer"
+                            >
+                              Delete
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </aside>
 
-        <main className="flex flex-col min-h-0 bg-[radial-gradient(circle_at_top,_rgba(241,245,249,0.7),_transparent_70%)]">
+        {/* Center: Active chat conversation */}
+        <main
+          className={`${
+            mobilePanel === 'chat' ? 'flex' : 'hidden md:flex'
+          } flex-col min-h-0 bg-[radial-gradient(circle_at_top,_rgba(241,245,249,0.7),_transparent_70%)]`}
+        >
+          <div className="h-12 shrink-0 border-b border-slate-200/80 bg-white/80 backdrop-blur px-4 md:px-6 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-sm font-semibold text-slate-900 truncate">
+                {activeChat?.title ?? 'Select a chat'}
+              </span>
+              {activeChat && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRenamingChatId(activeChat.id);
+                    setRenameText(activeChat.title);
+                    setMobilePanel('chats');
+                  }}
+                  className="text-[11px] text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  Rename
+                </button>
+              )}
+            </div>
+            <div className="text-[11px] font-medium text-slate-500 tabular-nums shrink-0">
+              {documents.length} {documents.length === 1 ? 'doc' : 'docs'} · {totalChunks} chunks
+            </div>
+          </div>
+
           <div className="flex-1 overflow-y-auto px-4 md:px-8 py-6">
             <div className="max-w-3xl mx-auto space-y-5">
-              {messages.length === 0 ? (
-                <div className="mt-10 md:mt-16 text-center space-y-6">
+              {loadingChatData ? (
+                <div className="flex items-center justify-center py-16 text-xs text-slate-500 gap-2">
+                  <Spinner className="w-4 h-4 text-slate-600" />
+                  <span>Loading chat &amp; documents...</span>
+                </div>
+              ) : messages.length === 0 ? (
+                <div className="mt-8 md:mt-14 text-center space-y-6">
                   <div className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-600 shadow-2xs">
                     <ShieldCheckIcon className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>Zero hallucinations by design</span>
+                    <span>Isolated to &ldquo;{activeChat?.title ?? 'this chat'}&rdquo;</span>
                   </div>
                   <div className="space-y-2">
                     <h2 className="text-2xl font-semibold tracking-tight text-slate-900">
-                      Ask high-trust questions across your files
+                      Ask high-trust questions in this chat
                     </h2>
                     <p className="text-sm text-slate-500 max-w-lg mx-auto leading-relaxed">
-                      Every answer retrieves only your latest document versions and must pass
-                      server-side verbatim quote verification—otherwise it returns{' '}
+                      This conversation searches only the current versions of documents uploaded to{' '}
+                      <span className="font-medium text-slate-700">
+                        {activeChat?.title ?? 'this chat'}
+                      </span>
+                      . Every claim requires a server-verified quote; otherwise it returns{' '}
                       <code className="rounded bg-amber-100/80 px-1.5 py-0.5 text-xs font-mono text-amber-900">
                         not found
                       </code>
@@ -717,8 +837,8 @@ export default function App() {
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-left pt-2">
                     {[
                       {
-                        title: 'Strict current version',
-                        desc: 'Replaced versions are automatically excluded from retrieval.',
+                        title: 'Per-chat document vault',
+                        desc: 'Each chat holds its own independent set of documents.',
                       },
                       {
                         title: 'Verified quotes only',
@@ -726,7 +846,7 @@ export default function App() {
                       },
                       {
                         title: 'Complete delete',
-                        desc: 'Removing a file deletes chunks, vectors, and quoting chats.',
+                        desc: 'Deleting a file or chat removes chunks, vectors, and quotes.',
                       },
                     ].map((card) => (
                       <div
@@ -762,7 +882,7 @@ export default function App() {
                             not found
                           </span>
                           <span className="text-xs text-amber-900/90">
-                            No server-verified evidence was found in your current document versions.
+                            No server-verified evidence was found in this chat&apos;s current documents.
                           </span>
                         </div>
                       ) : (
@@ -848,13 +968,14 @@ export default function App() {
                 <textarea
                   rows={1}
                   maxLength={2000}
+                  disabled={!activeChatId}
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
                   onKeyDown={handleComposerKeyDown}
                   placeholder={
                     documents.length === 0
-                      ? 'Upload a document in the vault, then ask a question...'
-                      : 'Ask a question across your current documents...'
+                      ? 'Upload a document to this chat vault, then ask...'
+                      : `Ask a question in "${activeChat?.title ?? 'this chat'}"...`
                   }
                   className="flex-1 resize-none bg-transparent py-1 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none max-h-36"
                 />
@@ -864,7 +985,7 @@ export default function App() {
                   </span>
                   <button
                     type="submit"
-                    disabled={asking || !question.trim()}
+                    disabled={!activeChatId || asking || !question.trim()}
                     className="rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 active:scale-[0.98] transition disabled:opacity-40 flex items-center gap-1.5 cursor-pointer"
                   >
                     <span>{asking ? 'Searching' : 'Ask'}</span>
@@ -875,6 +996,223 @@ export default function App() {
             </form>
           </div>
         </main>
+
+        {/* Right: Per-chat Document Vault */}
+        <aside
+          className={`${
+            mobilePanel === 'docs' ? 'flex' : 'hidden md:flex'
+          } border-l border-slate-200/90 bg-white flex-col min-h-0`}
+        >
+          <div className="p-4 border-b border-slate-200/80 space-y-3">
+            <div>
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500 truncate">
+                Vault · {activeChat?.title ?? 'Chat'}
+              </h2>
+              <p className="text-[11px] text-slate-400 mt-0.5">.txt, .md, or .pdf · max 10 MB</p>
+            </div>
+
+            <form onSubmit={handleUpload} className="space-y-2.5">
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={handleDrop}
+                onClick={() => fileInputRef.current?.click()}
+                className={`rounded-xl border border-dashed p-3.5 text-center transition cursor-pointer ${
+                  isDragging
+                    ? 'border-slate-900 bg-slate-100/80'
+                    : selectedFile
+                      ? 'border-emerald-300 bg-emerald-50/40'
+                      : 'border-slate-300 bg-slate-50/60 hover:border-slate-400 hover:bg-slate-50'
+                }`}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".txt,.md,.pdf"
+                  className="hidden"
+                  onChange={(e) => {
+                    const picked = e.target.files?.[0] ?? null;
+                    setSelectedFile(picked);
+                    setDocError(null);
+                    e.currentTarget.value = '';
+                  }}
+                />
+                {selectedFile ? (
+                  <div className="flex items-center justify-between gap-2 text-left">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-900 truncate">
+                        {selectedFile.name}
+                      </div>
+                      <div className="text-[11px] text-slate-500 tabular-nums">
+                        {formatBytes(selectedFile.size)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedFile(null);
+                        if (fileInputRef.current) fileInputRef.current.value = '';
+                      }}
+                      className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium text-slate-500 hover:bg-slate-200/70 hover:text-slate-800"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center gap-1 text-slate-500">
+                    <UploadIcon className="w-4 h-4 text-slate-400" />
+                    <span className="text-xs font-medium text-slate-700">
+                      Drop file here or click to browse
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <input
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Optional document title"
+                className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900 transition"
+              />
+
+              <button
+                type="submit"
+                disabled={!selectedFile || uploading}
+                className="w-full rounded-xl bg-slate-900 text-white py-2 text-xs font-medium hover:bg-slate-800 active:scale-[0.99] transition disabled:opacity-45 flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {uploading && <Spinner className="w-3.5 h-3.5" />}
+                <span>{uploading ? 'Chunking & embedding...' : 'Upload to This Chat'}</span>
+              </button>
+            </form>
+
+            {docError && (
+              <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-700 flex items-start justify-between gap-2">
+                <span>{docError}</span>
+                <button
+                  type="button"
+                  onClick={() => setDocError(null)}
+                  className="text-rose-500 hover:text-rose-800 font-medium"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+          </div>
+
+          <input
+            ref={versionInputRef}
+            type="file"
+            accept=".txt,.md,.pdf"
+            className="hidden"
+            onChange={(e) => handleVersionSelected(e.target.files?.[0])}
+          />
+
+          <div className="px-4 pt-3 pb-2 flex items-center justify-between gap-2">
+            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              Chat Documents ({documents.length})
+            </h3>
+          </div>
+
+          {documents.length > 1 && (
+            <div className="px-4 pb-2">
+              <input
+                type="search"
+                value={docSearch}
+                onChange={(e) => setDocSearch(e.target.value)}
+                placeholder="Filter documents..."
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-400"
+              />
+            </div>
+          )}
+
+          <div className="flex-1 overflow-y-auto px-4 pb-4 space-y-2.5">
+            {documents.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-5 text-center my-2">
+                <p className="text-xs font-medium text-slate-600">No documents in this chat</p>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Upload files here to scope Q&amp;A strictly to this chat&apos;s documents.
+                </p>
+              </div>
+            ) : filteredDocuments.length === 0 ? (
+              <p className="text-xs text-slate-500 py-4 text-center">No matching documents.</p>
+            ) : (
+              filteredDocuments.map((doc) => {
+                const badge = fileExtensionBadge(doc.fileName);
+                return (
+                  <div
+                    key={doc.id}
+                    className="group rounded-xl border border-slate-200/90 bg-white hover:border-slate-300 shadow-2xs p-3.5 space-y-2.5 transition"
+                  >
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center rounded border px-1.5 py-0.2 text-[10px] font-semibold tracking-wide ${badge.tone}`}
+                          >
+                            {badge.label}
+                          </span>
+                          <span className="font-medium text-sm text-slate-900 truncate">
+                            {doc.title}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 truncate tabular-nums">
+                          {doc.fileName} · {doc.chunkCount} chunks
+                        </div>
+                      </div>
+                      <span className="shrink-0 rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700 tabular-nums">
+                        v{doc.currentVersionNumber}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => triggerVersionUpload(doc.id)}
+                        disabled={replacingDocId === doc.id}
+                        className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 hover:border-slate-300 transition disabled:opacity-50 cursor-pointer"
+                      >
+                        {replacingDocId === doc.id ? 'Updating...' : 'New Version'}
+                      </button>
+
+                      {confirmDeleteDocId === doc.id ? (
+                        <div className="flex items-center gap-1.5 ml-auto">
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteDoc(doc.id)}
+                            disabled={deletingDocId === doc.id}
+                            className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-700 transition disabled:opacity-50 cursor-pointer"
+                          >
+                            {deletingDocId === doc.id ? 'Deleting...' : 'Confirm Delete'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteDocId(null)}
+                            className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteDocId(doc.id)}
+                          className="ml-auto rounded-lg border border-transparent px-2.5 py-1 text-[11px] font-medium text-slate-500 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </aside>
       </div>
     </div>
   );

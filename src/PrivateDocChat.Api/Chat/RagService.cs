@@ -52,8 +52,11 @@ public sealed class RagService(
         INNER JOIN document_versions v ON c.document_version_id = v.id
         INNER JOIN documents d ON v.document_id = d.id
         WHERE c.user_id = @userId
+          AND c.chat_id = @chatId
           AND v.user_id = @userId
+          AND v.chat_id = @chatId
           AND d.user_id = @userId
+          AND d.chat_id = @chatId
           AND v.is_current = TRUE
           AND d.current_version_id = v.id
           AND c.embedding IS NOT NULL
@@ -63,6 +66,7 @@ public sealed class RagService(
 
     public async Task<IReadOnlyList<RetrievedChunkRow>> RetrieveTopChunksAsync(
         Guid userId,
+        Guid chatId,
         float[] queryEmbedding,
         int topK = DefaultTopK,
         double maxCosineDistance = DefaultMaxCosineDistance,
@@ -73,18 +77,24 @@ public sealed class RagService(
         if (db.Database.IsNpgsql())
         {
             var userIdParam = new NpgsqlParameter("@userId", NpgsqlDbType.Uuid) { Value = userId };
+            var chatIdParam = new NpgsqlParameter("@chatId", NpgsqlDbType.Uuid) { Value = chatId };
             var vectorParam = new NpgsqlParameter("@queryEmbedding", new Vector(queryEmbedding));
             var topKParam = new NpgsqlParameter("@topK", NpgsqlDbType.Integer) { Value = topK };
 
             rows = await db.Database
-                .SqlQueryRaw<RetrievedChunkRow>(PostgresVectorRetrievalSql, userIdParam, vectorParam, topKParam)
+                .SqlQueryRaw<RetrievedChunkRow>(PostgresVectorRetrievalSql, userIdParam, chatIdParam, vectorParam, topKParam)
                 .ToListAsync(ct);
         }
         else
         {
-            var userIdParam = db.Database.GetDbConnection().CreateCommand().CreateParameter();
+            var cmd = db.Database.GetDbConnection().CreateCommand();
+            var userIdParam = cmd.CreateParameter();
             userIdParam.ParameterName = "@userId";
             userIdParam.Value = userId.ToString().ToUpperInvariant();
+
+            var chatIdParam = cmd.CreateParameter();
+            chatIdParam.ParameterName = "@chatId";
+            chatIdParam.Value = chatId.ToString().ToUpperInvariant();
 
             var sqliteRows = await db.Database
                 .SqlQueryRaw<SqliteChunkRow>(
@@ -101,13 +111,17 @@ public sealed class RagService(
                     INNER JOIN document_versions v ON c.document_version_id = v.id
                     INNER JOIN documents d ON v.document_id = d.id
                     WHERE UPPER(c.user_id) = @userId
+                      AND UPPER(c.chat_id) = @chatId
                       AND UPPER(v.user_id) = @userId
+                      AND UPPER(v.chat_id) = @chatId
                       AND UPPER(d.user_id) = @userId
+                      AND UPPER(d.chat_id) = @chatId
                       AND v.is_current = 1
                       AND UPPER(d.current_version_id) = UPPER(v.id)
                       AND c.embedding IS NOT NULL
                     """,
-                    userIdParam)
+                    userIdParam,
+                    chatIdParam)
                 .ToListAsync(ct);
 
             rows = sqliteRows
@@ -137,15 +151,16 @@ public sealed class RagService(
 
     public async Task<GroundedChatResult> AskAsync(
         Guid userId,
+        Guid chatId,
         string question,
         CancellationToken ct)
     {
         var queryEmbedding = await geminiClient.EmbedAsync(question, "RETRIEVAL_QUERY", ct);
-        var candidates = await RetrieveTopChunksAsync(userId, queryEmbedding, DefaultTopK, DefaultMaxCosineDistance, ct);
+        var candidates = await RetrieveTopChunksAsync(userId, chatId, queryEmbedding, DefaultTopK, DefaultMaxCosineDistance, ct);
 
         if (candidates.Count == 0)
         {
-            logger.LogInformation("RAG retrieval found 0 qualifying chunks for chat request.");
+            logger.LogInformation("RAG retrieval found 0 qualifying chunks for chat {ChatId}.", chatId);
             return new GroundedChatResult("not found", true, []);
         }
 
@@ -157,7 +172,8 @@ public sealed class RagService(
         var verified = VerifyModelReply(modelReply, candidates);
 
         logger.LogInformation(
-            "RAG answer processed: CandidateChunks={CandidateCount}, IsNotFound={IsNotFound}, VerifiedCitations={CitationCount}",
+            "RAG answer processed for chat {ChatId}: CandidateChunks={CandidateCount}, IsNotFound={IsNotFound}, VerifiedCitations={CitationCount}",
+            chatId,
             candidates.Count,
             verified.IsNotFound,
             verified.Citations.Count);

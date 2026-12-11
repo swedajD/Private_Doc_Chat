@@ -18,4 +18,4 @@ COPY --from=api-build /app/publish ./
 COPY --from=web-build /src/client/dist ./wwwroot
 ENV ASPNETCORE_URLS=http://+:8080
 EXPOSE 8080
-ENTRYPOINT ["dotnet", "PrivateDocChat.Api.dll"]
+ENTRYPOINT ["sh", "-c", "exec dotnet PrivateDocChat.Api.dll --urls http://0.0.0.0:${PORT:-8080}"]

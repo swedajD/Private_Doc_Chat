@@ -1,9 +1,21 @@
 using Microsoft.EntityFrameworkCore;
 using PrivateDocChat.Api.Auth;
 using PrivateDocChat.Api.Data;
+using PrivateDocChat.Api.Documents;
 using PrivateDocChat.Api.Gemini;
 
 namespace PrivateDocChat.Api.Chat;
+
+public sealed record CreateChatRequest(string? Title);
+public sealed record RenameChatRequest(string Title);
+
+public sealed record ChatSummaryDto(
+    Guid Id,
+    string Title,
+    int DocumentCount,
+    int MessageCount,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt);
 
 public sealed record ChatRequest(string Question);
 
@@ -17,6 +29,7 @@ public sealed record CitationDto(
 
 public sealed record ChatMessageDto(
     Guid Id,
+    Guid ChatId,
     string Role,
     string Content,
     bool IsNotFound,
@@ -27,27 +40,186 @@ public static class ChatEndpoints
 {
     public static IEndpointRouteBuilder MapChatEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/chat").RequireAuthorization();
+        var group = app.MapGroup("/api/chats").RequireAuthorization();
 
-        group.MapGet("/messages", async (
+        group.MapGet("/", async (
             ICurrentUserAccessor currentUser,
             AppDbContext db,
             CancellationToken ct) =>
         {
             var userId = currentUser.GetRequiredUserId();
 
+            var chats = await db.Chats
+                .AsNoTracking()
+                .Where(c => c.UserId == userId)
+                .OrderByDescending(c => c.UpdatedAt)
+                .Select(c => new ChatSummaryDto(
+                    c.Id,
+                    c.Title,
+                    c.Documents.Count(d => d.UserId == userId),
+                    c.Messages.Count(m => m.UserId == userId),
+                    c.CreatedAt,
+                    c.UpdatedAt))
+                .ToListAsync(ct);
+
+            return Results.Ok(chats);
+        });
+
+        group.MapPost("/", async (
+            CreateChatRequest? request,
+            ICurrentUserAccessor currentUser,
+            AppDbContext db,
+            CancellationToken ct) =>
+        {
+            var userId = currentUser.GetRequiredUserId();
+            var rawTitle = (request?.Title ?? string.Empty).Trim();
+            var title = string.IsNullOrWhiteSpace(rawTitle)
+                ? "New Chat"
+                : rawTitle.Length > 200 ? rawTitle[..200] : rawTitle;
+
+            var now = DateTimeOffset.UtcNow;
+            var chat = new Data.Chat
+            {
+                Id = Guid.NewGuid(),
+                UserId = userId,
+                Title = title,
+                CreatedAt = now,
+                UpdatedAt = now
+            };
+
+            db.Chats.Add(chat);
+            await db.SaveChangesAsync(ct);
+
+            return Results.Created($"/api/chats/{chat.Id}", new ChatSummaryDto(
+                chat.Id,
+                chat.Title,
+                0,
+                0,
+                chat.CreatedAt,
+                chat.UpdatedAt));
+        });
+
+        group.MapPatch("/{chatId:guid}", async (
+            Guid chatId,
+            RenameChatRequest request,
+            ICurrentUserAccessor currentUser,
+            AppDbContext db,
+            CancellationToken ct) =>
+        {
+            var userId = currentUser.GetRequiredUserId();
+            var title = (request.Title ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(title))
+            {
+                return Results.BadRequest(new { error = "Chat title is required." });
+            }
+
+            var chat = await db.Chats.FirstOrDefaultAsync(c => c.Id == chatId && c.UserId == userId, ct);
+            if (chat is null)
+            {
+                return Results.NotFound();
+            }
+
+            chat.Title = title.Length > 200 ? title[..200] : title;
+            chat.UpdatedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync(ct);
+
+            var docCount = await db.Documents.CountAsync(d => d.UserId == userId && d.ChatId == chatId, ct);
+            var msgCount = await db.ChatMessages.CountAsync(m => m.UserId == userId && m.ChatId == chatId, ct);
+
+            return Results.Ok(new ChatSummaryDto(
+                chat.Id,
+                chat.Title,
+                docCount,
+                msgCount,
+                chat.CreatedAt,
+                chat.UpdatedAt));
+        });
+
+        group.MapDelete("/{chatId:guid}", async (
+            Guid chatId,
+            ICurrentUserAccessor currentUser,
+            AppDbContext db,
+            ILoggerFactory loggerFactory,
+            CancellationToken ct) =>
+        {
+            var logger = loggerFactory.CreateLogger("PrivateDocChat.Chats");
+            var userId = currentUser.GetRequiredUserId();
+
+            var chat = await db.Chats.FirstOrDefaultAsync(c => c.Id == chatId && c.UserId == userId, ct);
+            if (chat is null)
+            {
+                return Results.NotFound();
+            }
+
+            var storagePaths = await db.DocumentVersions
+                .Where(v => v.UserId == userId && v.ChatId == chatId)
+                .Select(v => v.StoragePath)
+                .ToListAsync(ct);
+
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+
+            var citations = await db.MessageCitations
+                .Where(c => c.UserId == userId && c.ChatId == chatId)
+                .ToListAsync(ct);
+            db.MessageCitations.RemoveRange(citations);
+
+            var messages = await db.ChatMessages
+                .Where(m => m.UserId == userId && m.ChatId == chatId)
+                .ToListAsync(ct);
+            db.ChatMessages.RemoveRange(messages);
+
+            var chunks = await db.DocumentChunks
+                .Where(c => c.UserId == userId && c.ChatId == chatId)
+                .ToListAsync(ct);
+            db.DocumentChunks.RemoveRange(chunks);
+
+            var versions = await db.DocumentVersions
+                .Where(v => v.UserId == userId && v.ChatId == chatId)
+                .ToListAsync(ct);
+            db.DocumentVersions.RemoveRange(versions);
+
+            var docs = await db.Documents
+                .Where(d => d.UserId == userId && d.ChatId == chatId)
+                .ToListAsync(ct);
+            db.Documents.RemoveRange(docs);
+
+            db.Chats.Remove(chat);
+
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+
+            DocumentFileStore.DeleteFiles(storagePaths);
+            logger.LogInformation("Deleted chat {ChatId} and {FileCount} stored version files.", chatId, storagePaths.Count);
+
+            return Results.NoContent();
+        });
+
+        group.MapGet("/{chatId:guid}/messages", async (
+            Guid chatId,
+            ICurrentUserAccessor currentUser,
+            AppDbContext db,
+            CancellationToken ct) =>
+        {
+            var userId = currentUser.GetRequiredUserId();
+            var ownsChat = await db.Chats.AnyAsync(c => c.Id == chatId && c.UserId == userId, ct);
+            if (!ownsChat)
+            {
+                return Results.NotFound();
+            }
+
             var messages = await db.ChatMessages
                 .AsNoTracking()
-                .Where(m => m.UserId == userId)
+                .Where(m => m.UserId == userId && m.ChatId == chatId)
                 .OrderBy(m => m.CreatedAt)
                 .Select(m => new ChatMessageDto(
                     m.Id,
+                    m.ChatId,
                     m.Role,
                     m.Content,
                     m.IsNotFound,
                     m.CreatedAt,
                     m.Citations
-                        .Where(c => c.UserId == userId)
+                        .Where(c => c.UserId == userId && c.ChatId == chatId)
                         .Select(c => new CitationDto(
                             c.DocumentId,
                             c.DocumentVersionId,
@@ -61,7 +233,8 @@ public static class ChatEndpoints
             return Results.Ok(messages);
         });
 
-        group.MapPost("/", async (
+        group.MapPost("/{chatId:guid}/ask", async (
+            Guid chatId,
             ChatRequest request,
             ICurrentUserAccessor currentUser,
             AppDbContext db,
@@ -69,6 +242,12 @@ public static class ChatEndpoints
             CancellationToken ct) =>
         {
             var userId = currentUser.GetRequiredUserId();
+            var chat = await db.Chats.FirstOrDefaultAsync(c => c.Id == chatId && c.UserId == userId, ct);
+            if (chat is null)
+            {
+                return Results.NotFound();
+            }
+
             var question = (request.Question ?? string.Empty).Trim();
             if (string.IsNullOrWhiteSpace(question))
             {
@@ -83,7 +262,7 @@ public static class ChatEndpoints
             GroundedChatResult result;
             try
             {
-                result = await ragService.AskAsync(userId, question, ct);
+                result = await ragService.AskAsync(userId, chatId, question, ct);
             }
             catch (GeminiTransientException)
             {
@@ -91,12 +270,14 @@ public static class ChatEndpoints
                     new { error = "AI model service is temporarily busy (503). Please try again in a moment." },
                     statusCode: StatusCodes.Status503ServiceUnavailable);
             }
+
             var now = DateTimeOffset.UtcNow;
 
             var userMsg = new ChatMessage
             {
                 Id = Guid.NewGuid(),
                 UserId = userId,
+                ChatId = chatId,
                 Role = "user",
                 Content = question,
                 IsNotFound = false,
@@ -108,6 +289,7 @@ public static class ChatEndpoints
             {
                 Id = assistantMsgId,
                 UserId = userId,
+                ChatId = chatId,
                 Role = "assistant",
                 Content = result.Answer,
                 IsNotFound = result.IsNotFound,
@@ -116,6 +298,7 @@ public static class ChatEndpoints
                 {
                     Id = Guid.NewGuid(),
                     UserId = userId,
+                    ChatId = chatId,
                     ChatMessageId = assistantMsgId,
                     DocumentId = c.DocumentId,
                     DocumentVersionId = c.DocumentVersionId,
@@ -128,10 +311,12 @@ public static class ChatEndpoints
 
             db.ChatMessages.Add(userMsg);
             db.ChatMessages.Add(assistantMsg);
+            chat.UpdatedAt = now;
             await db.SaveChangesAsync(ct);
 
             return Results.Ok(new ChatMessageDto(
                 assistantMsg.Id,
+                assistantMsg.ChatId,
                 assistantMsg.Role,
                 assistantMsg.Content,
                 assistantMsg.IsNotFound,
